@@ -7,6 +7,7 @@ const Ai = @import("ai.zig").Ai;
 const Decision = @import("ai.zig").Decision;
 const Settings = @import("settings.zig").Settings;
 const strategy = @import("count_to_21").strategy;
+const coach = @import("coach.zig");
 
 const Game = rules.Game;
 const V = rl.Vector2;
@@ -18,6 +19,7 @@ pub const names = [rules.max_seats][:0]const u8{ "Rusty", "Hopper", "Bao", "Miso
 
 const seat_x = [rules.max_seats]f32{ 140, 390, 640, 890, 1140 };
 const seat_y = [rules.max_seats]f32{ 498, 556, 578, 556, 498 };
+const cards_above_plate = 99;
 const shoe_position: V = .init(868, 84);
 
 const CardMotion = struct { position: V = shoe_position, flip: f32 = 0, placed: bool = false };
@@ -34,6 +36,11 @@ pub const Table = struct {
     decision: ?Decision = null,
     said: [rules.max_seats]?Decision = @splat(null),
     said_age: [rules.max_seats]f32 = @splat(0),
+    show_badges: bool = false,
+    round_start: usize = 0,
+    count_before: i32 = 0,
+    quiz: coach.Quiz = .{},
+    verdict: ?struct { right: bool, text: [320]u8, len: usize, headline: rules.Move } = null,
 
     pub fn init(seed: u64, controls: [rules.max_seats]rules.Control) Table {
         return .{ .game = .init(seed, controls) };
@@ -69,7 +76,8 @@ pub const Table = struct {
             table.bettor = null;
         } else if (table.bettor != game.turn_seat) {
             table.bettor = game.turn_seat;
-            table.pending_bet = game.clampBet(game.turn_seat, game.seats[game.turn_seat].last_bet);
+            const start = if (settings.coach == .guide) coach.suggestedBet(game) else game.seats[game.turn_seat].last_bet;
+            table.pending_bet = game.clampBet(game.turn_seat, start);
         }
     }
 
@@ -111,17 +119,54 @@ pub const Table = struct {
         table.game.startBetting();
         table.motion = @splat(.{});
         table.timer = 0;
+        table.round_start = table.game.next_card;
+        table.count_before = table.game.running_count;
+        table.verdict = null;
     }
 
-    pub fn render(table: *Table) void {
+    pub fn render(table: *Table, mode: coach.Mode) void {
+        const quiz_was_open = table.quiz.open;
+        const input = draw.input_enabled;
+        draw.input_enabled = input and !quiz_was_open;
+        table.renderTable(mode);
+        draw.input_enabled = input;
+        if (quiz_was_open and table.quiz.render(&table.game, table.round_start, table.count_before)) {
+            table.quiz.open = false;
+            table.nextRound();
+        }
+        draw.drawConfetti();
+    }
+
+    fn renderTable(table: *Table, mode: coach.Mode) void {
         draw.felt();
+        table.show_badges = mode == .guide;
         table.renderDealer();
         for (0..rules.max_seats) |seat| {
             if (table.game.seats[seat].control != .empty) table.renderSeat(seat);
         }
         for (0..rules.max_seats) |seat| table.renderSpeech(seat);
-        draw.drawConfetti();
-        table.renderControls();
+        switch (mode) {
+            .guide => coach.guide(&table.game, table.round_start, table.count_before),
+            .quiz => table.renderVerdict(),
+            .off => {},
+        }
+        if (mode != .off) coach.countPanel(&table.game, mode == .quiz);
+        table.renderControls(mode);
+    }
+
+    fn renderVerdict(table: *Table) void {
+        const verdict = table.verdict orelse {
+            coach.say("YOU COUNT", "Keep the running count in your head. I hide it, and ask you for it after each round.", .calm);
+            return;
+        };
+        const headline = if (verdict.right) "GOOD MOVE!" else fmt("{s} IS BETTER", .{strategy.moveName(verdict.headline)});
+        coach.say(headline, verdict.text[0..verdict.len], if (verdict.right) .happy else .sad);
+    }
+
+    fn judgeMove(table: *Table, move: rules.Move) void {
+        const advice = strategy.advise(&table.game);
+        table.verdict = .{ .right = advice.move == move, .headline = advice.move, .text = undefined, .len = 0 };
+        table.verdict.?.len = strategy.explain(&table.game, advice, &table.verdict.?.text).len;
     }
 
     fn renderDealer(table: *Table) void {
@@ -166,6 +211,10 @@ pub const Table = struct {
         if (near and !hidden) motion.flip = @min(motion.flip + dt * 4.5, 1);
         const lift = @sin(motion.flip * std.math.pi) * 0.12;
         draw.cardFace(card, motion.position, 1 + lift, motion.flip);
+        if (table.show_badges and motion.flip > 0.5) {
+            const pop = @sin(motion.flip * std.math.pi) * 0.9;
+            coach.badge(card, motion.position.x - 18, motion.position.y + 31, 0.85 + pop);
+        }
     }
 
     fn renderSeat(table: *Table, index: usize) void {
@@ -187,7 +236,7 @@ pub const Table = struct {
         draw.chip(.init(x - 28, y + 11), 8, draw.yellow, "");
         draw.title(fmt("{d}", .{seat.chips}), x - 14, y + 1, 19, draw.yellow, .left);
 
-        const cards_y = y - 86;
+        const cards_y = y - cards_above_plate;
         const hands = seat.activeHands();
         for (hands, 0..) |*hand, i| {
             const split = hands.len == 2;
@@ -195,7 +244,7 @@ pub const Table = struct {
             const active = game.phase == .playing and acting and game.turn_hand == i;
             if (split and active) draw.round(.init(hand_x - 59, cards_y - 53, 118, 106), 16, draw.fade(draw.yellow, 0.55));
             table.renderHand(hand, .init(hand_x, cards_y), if (split) 112 else 190, false);
-            if (hand.len > 1) totalBubble(hand, .init(hand_x, cards_y + 44));
+            if (hand.len > 1) totalBubble(hand, .init(hand_x, cards_y + 58));
             const bet_y = cards_y - 66;
             if (hand.outcome) |outcome| {
                 table.renderOutcome(outcome, hand, .init(hand_x, bet_y - 4), i);
@@ -204,7 +253,12 @@ pub const Table = struct {
                 draw.title(fmt("{d}", .{hand.bet}), hand_x, bet_y - 11, 22, draw.white, .left);
             }
         }
-        if (acting) {
+        if (seat.insurance > 0) {
+            const paid = if (game.phase == .settled and game.dealer.isBlackjack()) seat.insurance * 2 else -seat.insurance;
+            const label = if (game.phase == .settled) fmt("insurance {s}", .{coach.signed(paid)}) else fmt("insurance {d}", .{seat.insurance});
+            draw.title(label, x, cards_y - 112, 17, draw.white, .center);
+        }
+        if (acting and seat.control == .human) {
             const top = if (hands.len == 0 and game.phase == .betting) y - 46 else cards_y - 100;
             draw.arrow(x, top + 6 * @sin(time * 7));
         }
@@ -226,9 +280,9 @@ pub const Table = struct {
         const note = if (confidence) |c| fmt("{d:.0}% sure", .{c * 100}) else "";
         const w = @max(draw.titleWidth(label, 24), draw.textWidth(note, 15), 34) + 28;
         const h: f32 = if (confidence == null) 40 else 56;
-        const x = seat_x[seat] - 78;
-        const y = seat_y[seat] - 40;
-        const rect: Rect = .init(@max(x - w / 2, 10), y - h - 14, w, h);
+        const x = seat_x[seat];
+        const y = seat_y[seat] - @as(f32, if (game.seats[seat].hand_count == 0) 32 else cards_above_plate + 80);
+        const rect: Rect = .init(x - w / 2, y - h - 14, w, h);
         draw.round(draw.grow(rect, 4), 18, draw.ink);
         draw.arrow(x, y - 8);
         draw.round(rect, 14, draw.yellow);
@@ -278,12 +332,14 @@ pub const Table = struct {
         draw.title(label, center.x, center.y - size / 2, size, draw.white, .center);
     }
 
-    fn renderControls(table: *Table) void {
+    fn renderControls(table: *Table, mode: coach.Mode) void {
         const game = &table.game;
         rl.drawRectangleRec(.init(-2000, 622, 5280, 500), draw.fade(draw.ink, 0.6));
         const seat = game.actor() orelse {
             if (game.phase == .settled and table.settled_for > 0.6) {
-                if (draw.button(.init(530, 634, 220, 68), "NEXT ROUND", draw.green, .{ .size = 30, .key = .enter, .pulse = true })) table.nextRound();
+                if (draw.button(.init(530, 634, 220, 68), "NEXT ROUND", draw.green, .{ .size = 30, .key = .enter, .pulse = true })) {
+                    if (mode == .quiz) table.quiz.start(table.count_before) else table.nextRound();
+                }
             }
             return;
         };
@@ -291,20 +347,22 @@ pub const Table = struct {
         switch (game.phase) {
             .betting => table.renderBetting(seat),
             .insurance => {
-                draw.title(fmt("{s}: insurance?", .{table.seatName(seat)}), 630, 652, 26, draw.white, .right);
+                draw.title(fmt("{s}: insurance for {d}?", .{ table.seatName(seat), @divExact(game.actingHand().bet, 2) }), 630, 652, 26, draw.white, .right);
                 if (draw.button(.init(650, 634, 150, 68), "YES", draw.green, .{ .key = .y, .hint = "Y" })) {
                     game.insure(true);
                 } else if (draw.button(.init(816, 634, 150, 68), "NO", draw.red, .{ .key = .n, .hint = "N" })) {
                     game.insure(false);
                 }
             },
-            else => table.renderMoves(),
+            else => table.renderMoves(mode),
         }
     }
 
     fn renderBetting(table: *Table, seat: usize) void {
         const game = &table.game;
-        draw.title(fmt("{s}, place your bet", .{table.seatName(seat)}), 136, 656, 23, draw.white, .left);
+        const name = table.seatName(seat);
+        const prompt = if (std.mem.eql(u8, name, "You")) "Place your bet" else fmt("{s}, place your bet", .{name});
+        draw.title(prompt, 136, 656, 23, draw.white, .left);
         const chips = [_]struct { amount: i32, color: rl.Color }{
             .{ .amount = 10, .color = draw.blue },
             .{ .amount = 50, .color = draw.red },
@@ -323,7 +381,7 @@ pub const Table = struct {
         if (draw.button(.init(938, 636, 180, 68), "DEAL", draw.green, .{ .size = 32, .key = .enter, .pulse = true })) game.bet(table.pending_bet);
     }
 
-    fn renderMoves(table: *Table) void {
+    fn renderMoves(table: *Table, mode: coach.Mode) void {
         const game = &table.game;
         const Option = struct { move: rules.Move, label: [:0]const u8, color: rl.Color, key: rl.KeyboardKey, hint: [:0]const u8 };
         const options = [_]Option{
@@ -333,16 +391,21 @@ pub const Table = struct {
             .{ .move = .split, .label = "SPLIT", .color = draw.blue, .key = .p, .hint = "P" },
             .{ .move = .surrender, .label = "FOLD", .color = draw.orange, .key = .f, .hint = "F" },
         };
+        const best = if (mode == .guide) strategy.advise(game).move else null;
         var chosen: ?rules.Move = null;
         for (options, 0..) |option, i| {
             const rect: Rect = .init(236 + @as(f32, @floatFromInt(i)) * 164, 634, 150, 68);
             if (draw.button(rect, option.label, option.color, .{
                 .size = 28,
                 .enabled = game.isLegal(option.move),
+                .pulse = best == option.move,
                 .key = option.key,
                 .hint = option.hint,
             })) chosen = option.move;
         }
-        if (chosen) |move| table.play(move);
+        if (chosen) |move| {
+            if (mode == .quiz) table.judgeMove(move);
+            table.play(move);
+        }
     }
 };

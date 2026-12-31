@@ -185,7 +185,7 @@ pub fn moveName(move: Move) []const u8 {
 }
 
 fn upName(game: *const Game) []const u8 {
-    const names = [_][]const u8{ "ace", "2", "3", "4", "5", "6", "7", "8", "9", "10", "jack", "queen", "king" };
+    const names = [_][]const u8{ "an ace", "a 2", "a 3", "a 4", "a 5", "a 6", "a 7", "an 8", "a 9", "a 10", "a jack", "a queen", "a king" };
     return names[game.upcard().rank - 1];
 }
 
@@ -193,6 +193,7 @@ pub fn explain(game: *Game, advice: Advice, buffer: []u8) []const u8 {
     const hand = game.actingHand();
     const total = hand.total();
     const up = upName(game);
+    const up_bare = up[std.mem.findScalar(u8, up, ' ').? + 1 ..];
     const bust = bustPercent(game, hand);
     const tens = tensPercent(game);
     const count = game.trueCount();
@@ -219,23 +220,23 @@ pub fn explain(game: *Game, advice: Advice, buffer: []u8) []const u8 {
         else if (hand.isSoft())
             out.print("Your ace can count as 1, so one card cannot bust you. Try to improve.", .{})
         else
-            out.print("The dealer's {s} is strong and likely makes 17 or more. A hit busts {d}% of the time, but standing on {d} loses more often.", .{ up, bust, total }),
+            out.print("The dealer's {s} is strong and likely makes 17 or more. A hit busts {d}% of the time, but standing on {d} loses more often.", .{ up_bare, bust, total }),
         .stand => if (hand.isSoft())
-            out.print("Soft {d} is already good against a {s}. Keep it.", .{ total, up })
+            out.print("Soft {d} is already good against {s}. Keep it.", .{ total, up })
         else if (total >= 17)
             out.print("{d} is a good total. A hit busts {d}% of the time.", .{ total, bust })
         else
-            out.print("The dealer's {s} is weak and may bust. A hit busts you {d}% of the time, so let the dealer take the risk.", .{ up, bust }),
+            out.print("The dealer's {s} is weak and may bust. A hit busts you {d}% of the time, so let the dealer take the risk.", .{ up_bare, bust }),
         .double => if (hand.isSoft())
-            out.print("The dealer's {s} is weak and one card cannot bust you. Good time to bet more.", .{up})
+            out.print("The dealer's {s} is weak and one card cannot bust you. Good time to bet more.", .{up_bare})
         else
             out.print("{d} is a great start and {d}% of the cards left are tens. Double the bet and take one card.", .{ total, tens }),
         .split => switch (hand.buffer[0].value()) {
             1 => out.print("Two aces make two hands that each start with 11. Always split them.", .{}),
             8 => out.print("16 is the worst total. Two hands that start with 8 do better. Always split them.", .{}),
-            else => out.print("Against a {s}, two hands that start with {d} do better than one {d}.", .{ up, hand.buffer[0].value(), total }),
+            else => out.print("Against {s}, two hands that start with {d} do better than one {d}.", .{ up, hand.buffer[0].value(), total }),
         },
-        .surrender => out.print("{d} against a {s} wins less than 1 time in 4. Give up half the bet and save the rest.", .{ total, up }),
+        .surrender => out.print("{d} against {s} wins less than 1 time in 4. Give up half the bet and save the rest.", .{ total, up }),
     }) catch {};
     return writer.buffered();
 }

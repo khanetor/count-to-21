@@ -5,6 +5,8 @@ const draw = @import("draw.zig");
 const Ai = @import("ai.zig").Ai;
 const Server = @import("ai.zig").Server;
 
+const Mode = @import("coach.zig").Mode;
+
 const Io = std.Io;
 const Rect = rl.Rectangle;
 const visible_rows = 5;
@@ -13,12 +15,14 @@ const Stored = struct {
     url: []const u8 = "http://localhost:11434",
     token: []const u8 = "",
     model: []const u8 = "",
+    coach: Mode = .guide,
 };
 
 pub const Settings = struct {
     url: draw.TextField = .{},
     token: draw.TextField = .{},
     model: draw.TextField = .{},
+    coach: Mode = .guide,
     open: bool = false,
     focus: enum { none, url, token } = .none,
     list_open: bool = false,
@@ -35,6 +39,7 @@ pub const Settings = struct {
         settings.url.set(stored.url);
         settings.token.set(stored.token);
         settings.model.set(stored.model);
+        settings.coach = stored.coach;
         return settings;
     }
 
@@ -60,6 +65,7 @@ pub const Settings = struct {
             .url = settings.url.slice(),
             .token = settings.token.slice(),
             .model = settings.model.slice(),
+            .coach = settings.coach,
         };
         const bytes = try std.json.Stringify.valueAlloc(arena, stored, .{ .whitespace = .indent_2 });
         var dir = try Io.Dir.cwd().createDirPathOpen(io, try directory(arena, environ), .{});
@@ -73,31 +79,31 @@ pub const Settings = struct {
 
     pub fn render(settings: *Settings, ai: *Ai) bool {
         rl.drawRectangleRec(.init(-2000, -2000, 6000, 6000), draw.fade(draw.ink, 0.7));
-        draw.panel(.init(240, 70, 800, 580), draw.cream);
-        draw.title("SETTINGS", 640, 88, 48, draw.yellow, .center);
+        draw.panel(.init(240, 46, 800, 640), draw.cream);
+        draw.title("SETTINGS", 640, 62, 48, draw.yellow, .center);
 
         const list_was_open = settings.list_open;
         draw.input_enabled = !list_was_open;
-        const url_field: Rect = .init(280, 184, 720, 46);
-        const token_field: Rect = .init(280, 272, 720, 46);
-        draw.text("AI server address", 282, 154, 21, draw.ink, .left);
+        const url_field: Rect = .init(280, 150, 720, 46);
+        const token_field: Rect = .init(280, 236, 720, 46);
+        draw.text("AI server address", 282, 120, 21, draw.ink, .left);
         settings.url.show(url_field, settings.focus == .url, false, "http://localhost:11434");
-        draw.text("API token (leave empty for local Ollama)", 282, 242, 21, draw.ink, .left);
+        draw.text("API token (leave empty for local Ollama)", 282, 206, 21, draw.ink, .left);
         settings.token.show(token_field, settings.focus == .token, true, "none");
         if (draw.input_enabled and rl.isMouseButtonPressed(.left)) {
             settings.focus = if (rl.checkCollisionPointRec(draw.mouse, url_field)) .url else if (rl.checkCollisionPointRec(draw.mouse, token_field)) .token else .none;
         }
         if (draw.input_enabled and rl.isKeyPressed(.tab)) settings.focus = if (settings.focus == .url) .token else .url;
 
-        if (draw.button(.init(284, 344, 230, 60), "FIND MODELS", draw.blue, .{ .size = 26, .enabled = !ai.searching })) {
+        if (draw.button(.init(284, 304, 230, 60), "FIND MODELS", draw.blue, .{ .size = 26, .enabled = !ai.searching })) {
             settings.focus = .none;
             ai.findModels(settings.server());
         }
         const status, const status_color = searchStatus(ai);
-        _ = draw.wrapped(status, 540, 350, 450, 19, status_color);
+        _ = draw.wrapped(status, 540, 322, 450, 19, status_color);
 
-        draw.text("System One model", 282, 424, 21, draw.ink, .left);
-        const model_field: Rect = .init(284, 456, 712, 50);
+        draw.text("System One model", 282, 380, 21, draw.ink, .left);
+        const model_field: Rect = .init(284, 410, 712, 50);
         const model_label = if (settings.model.len == 0) "None: AI players use the strategy book" else draw.fmt("{s}", .{settings.model.slice()});
         if (dropdownHead(model_field, model_label, ai.models.count > 0)) {
             settings.list_open = true;
@@ -105,8 +111,21 @@ pub const Settings = struct {
             settings.focus = .none;
         }
 
-        if (settings.save_failed) draw.text("Could not save settings to disk.", 640, 522, 18, draw.red, .center);
-        const done = draw.button(.init(530, 562, 220, 68), "DONE", draw.green, .{ .size = 32, .key = .escape });
+        draw.text("Coach", 282, 476, 21, draw.ink, .left);
+        const modes = [_]struct { mode: Mode, label: [:0]const u8, about: [:0]const u8 }{
+            .{ .mode = .guide, .label = "GUIDE", .about = "Shows the count, the best move, and why." },
+            .{ .mode = .quiz, .label = "QUIZ", .about = "Hides the count and asks you for it after each round." },
+            .{ .mode = .off, .label = "OFF", .about = "Just blackjack." },
+        };
+        for (modes, 0..) |entry, i| {
+            const rect: Rect = .init(284 + @as(f32, @floatFromInt(i)) * 150, 506, 136, 50);
+            const chosen = settings.coach == entry.mode;
+            if (draw.button(rect, entry.label, if (chosen) draw.orange else draw.gray, .{ .size = 22 })) settings.coach = entry.mode;
+            if (chosen) draw.text(entry.about, 284, 566, 18, draw.ink, .left);
+        }
+
+        if (settings.save_failed) draw.text("Could not save settings to disk.", 900, 632, 18, draw.red, .center);
+        const done = draw.button(.init(530, 604, 220, 66), "DONE", draw.green, .{ .size = 32, .key = .escape });
         draw.input_enabled = true;
         if (list_was_open) settings.renderList(ai, model_field);
         return done;

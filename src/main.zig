@@ -6,6 +6,7 @@ const Table = @import("table.zig").Table;
 const animals = @import("table.zig").animals;
 const Ai = @import("ai.zig").Ai;
 const Settings = @import("settings.zig").Settings;
+const Lesson = @import("coach.zig").Lesson;
 
 const Screen = enum { title, setup, table };
 
@@ -13,6 +14,7 @@ const App = struct {
     init: std.process.Init,
     ai: Ai,
     settings: Settings,
+    lesson: Lesson = .{},
     screen: Screen = .title,
     controls: [rules.max_seats]rules.Control = .{ .ai, .ai, .human, .ai, .ai },
     table: Table = undefined,
@@ -26,14 +28,16 @@ const App = struct {
         draw.beginFrame();
         defer draw.endFrame();
         draw.background();
-        draw.input_enabled = !app.settings.open;
         const settings_were_open = app.settings.open;
+        const lesson_was_open = app.lesson.open;
+        draw.input_enabled = !settings_were_open and !lesson_was_open;
         switch (app.screen) {
             .title => app.renderTitle(),
             .setup => app.renderSetup(),
             .table => app.renderTable(),
         }
         draw.input_enabled = true;
+        if (lesson_was_open) app.lesson.render();
         if (settings_were_open and app.settings.render(&app.ai)) {
             app.settings.open = false;
             app.settings.save(app.init.io, app.init.gpa, app.init.environ_map);
@@ -47,7 +51,7 @@ const App = struct {
     }
 
     fn renderTable(app: *App) void {
-        app.table.render();
+        app.table.render(app.settings.coach);
         if (draw.button(.init(16, 640, 92, 30), "MENU", draw.navy, .{ .size = 16 })) {
             app.ai.forget();
             app.screen = .title;
@@ -64,12 +68,13 @@ const App = struct {
         bouncingTitle("COUNT TO 21", 300, 110);
         for (animals, 0..) |animal, i| {
             const n: f32 = @floatFromInt(i);
-            const spot = [_]f32{ 150, 290, 990, 1130, 1210 };
+            const spot = [_]f32{ 90, 215, 340, 985, 1130 };
             draw.avatar(animal, .init(spot[i], 560 + 12 * @abs(@sin(time * 3 + n))), 52, .happy);
         }
         if (draw.button(.init(500, 470, 280, 96), "PLAY", draw.yellow, .{ .size = 52, .key = .enter, .pulse = true })) app.screen = .setup;
-        if (draw.button(.init(500, 610, 134, 60), "SETTINGS", draw.navy, .{ .size = 22 })) app.settings.open = true;
-        if (draw.button(.init(646, 610, 134, 60), "QUIT", draw.navy, .{ .size = 22 })) app.quit = true;
+        if (draw.button(.init(420, 610, 180, 60), "HOW TO COUNT", draw.purple, .{ .size = 22 })) app.lesson.open = true;
+        if (draw.button(.init(612, 610, 134, 60), "SETTINGS", draw.navy, .{ .size = 22 })) app.settings.open = true;
+        if (draw.button(.init(758, 610, 102, 60), "QUIT", draw.navy, .{ .size = 22 })) app.quit = true;
     }
 
     fn renderSetup(app: *App) void {
