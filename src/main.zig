@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const rl = @import("raylib");
 const draw = @import("draw.zig");
 const rules = @import("count_to_21").game;
@@ -129,6 +130,11 @@ pub fn main(init: std.process.Init) !void {
     defer rl.closeWindow();
     rl.setWindowMinSize(draw.width / 2, draw.height / 2);
     rl.setExitKey(.null);
+    if (builtin.os.tag != .macos) {
+        const icon = try rl.loadImageFromMemory(".png", @embedFile("assets/icon.png"));
+        defer icon.unload();
+        rl.setWindowIcon(icon);
+    }
     try draw.loadFonts();
     defer draw.unloadFonts();
 

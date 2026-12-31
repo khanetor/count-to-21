@@ -29,6 +29,12 @@ pub fn build(b: *std.Build) void {
     });
     exe.root_module.linkLibrary(raylib.artifact("raylib"));
 
+    if (b.option([]const u8, "macos-sdk", "Path of the macOS SDK, needed to target an older macOS")) |sdk| {
+        exe.root_module.addSystemFrameworkPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "System/Library/Frameworks" }) });
+        exe.root_module.addLibraryPath(.{ .cwd_relative = b.pathJoin(&.{ sdk, "usr/lib" }) });
+    }
+    if (target.result.os.tag == .windows and optimize != .debug) exe.subsystem = .windows;
+
     b.installArtifact(exe);
 
     const run_step = b.step("run", "Run the app");
