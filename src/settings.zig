@@ -4,6 +4,9 @@ const rl = @import("raylib");
 const draw = @import("draw.zig");
 const Ai = @import("ai.zig").Ai;
 const Server = @import("ai.zig").Server;
+const max_models = @import("ai.zig").max_models;
+const sameOrigin = @import("ai.zig").sameOrigin;
+const sendsTokenInClear = @import("ai.zig").sendsTokenInClear;
 
 const Mode = @import("coach.zig").Mode;
 
@@ -27,16 +30,25 @@ pub const Settings = struct {
     focus: enum { none, url, token } = .none,
     list_open: bool = false,
     list_scroll: usize = 0,
+    checked_url: draw.TextField = .{},
     save_failed: bool = false,
+    notice: [:0]const u8 = "",
 
     pub fn server(settings: *const Settings) Server {
         return .{ .url = settings.url.slice(), .token = settings.token.slice() };
     }
 
     pub fn load(io: Io, arena: std.mem.Allocator, environ: *const std.process.Environ.Map) Settings {
-        const stored = read(io, arena, environ) catch Stored{};
         var settings: Settings = .{};
+        const stored = read(io, arena, environ) catch |failure| blk: {
+            if (failure != error.FileNotFound and failure != error.NoHome) {
+                keepUnreadable(io, arena, environ) catch {};
+                settings.notice = "Old settings were unreadable. Kept as settings.old.json.";
+            }
+            break :blk Stored{};
+        };
         settings.url.set(stored.url);
+        settings.checked_url.set(stored.url);
         settings.token.set(stored.token);
         settings.model.set(stored.model);
         settings.coach = stored.coach;
@@ -49,12 +61,30 @@ pub const Settings = struct {
         return std.json.parseFromSliceLeaky(Stored, arena, bytes, .{ .ignore_unknown_fields = true });
     }
 
-    pub fn save(settings: *Settings, io: Io, gpa: std.mem.Allocator, environ: *const std.process.Environ.Map) void {
-        settings.write(io, gpa, environ) catch {
-            settings.save_failed = true;
-            return;
-        };
+    fn keepUnreadable(io: Io, arena: std.mem.Allocator, environ: *const std.process.Environ.Map) !void {
+        var dir = try Io.Dir.cwd().openDir(io, try directory(arena, environ), .{});
+        defer dir.close(io);
+        try dir.rename(file_name, dir, "settings.old.json", io);
+    }
+
+    pub fn close(settings: *Settings, io: Io, gpa: std.mem.Allocator, environ: *const std.process.Environ.Map) void {
+        const failed_before = settings.save_failed;
         settings.save_failed = false;
+        settings.notice = "";
+        settings.write(io, gpa, environ) catch {
+            settings.save_failed = !failed_before;
+            settings.notice = "Could not save to disk. Press DONE again to go on.";
+        };
+        settings.open = settings.save_failed;
+    }
+
+    fn dropCredentialsOfOldServer(settings: *Settings, ai: *Ai) void {
+        if (sameOrigin(settings.url.slice(), settings.checked_url.slice())) return;
+        settings.checked_url.set(settings.url.slice());
+        if (settings.token.len > 0) settings.notice = "New server, so the old token was removed.";
+        settings.token.set("");
+        settings.model.set("");
+        ai.forgetModels();
     }
 
     fn write(settings: *const Settings, io: Io, gpa: std.mem.Allocator, environ: *const std.process.Environ.Map) !void {
@@ -70,11 +100,13 @@ pub const Settings = struct {
         const bytes = try std.json.Stringify.valueAlloc(arena, stored, .{ .whitespace = .indent_2 });
         var dir = try Io.Dir.cwd().createDirPathOpen(io, try directory(arena, environ), .{});
         defer dir.close(io);
-        try dir.writeFile(io, .{
-            .sub_path = file_name,
-            .data = bytes,
-            .flags = .{ .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600) },
+        var file = try dir.createFileAtomic(io, file_name, .{
+            .permissions = if (builtin.os.tag == .windows) .default_file else .fromMode(0o600),
+            .replace = true,
         });
+        defer file.deinit(io);
+        try file.file.writeStreamingAll(io, bytes);
+        try file.replace(io);
     }
 
     pub fn render(settings: *Settings, ai: *Ai) bool {
@@ -95,11 +127,17 @@ pub const Settings = struct {
         }
         if (draw.input_enabled and rl.isKeyPressed(.tab)) settings.focus = if (settings.focus == .url) .token else .url;
 
+        if (settings.focus != .url) settings.dropCredentialsOfOldServer(ai);
+
         if (draw.button(.init(284, 304, 230, 60), "FIND MODELS", draw.blue, .{ .size = 26, .enabled = !ai.searching })) {
             settings.focus = .none;
+            settings.dropCredentialsOfOldServer(ai);
             ai.findModels(settings.server());
         }
-        const status, const status_color = searchStatus(ai);
+        const status, const status_color = if (settings.token.len > 0 and sendsTokenInClear(settings.url.slice()))
+            .{ "This address is not encrypted: others on the network can read your token. Use https if you can.", draw.red }
+        else
+            searchStatus(ai);
         _ = draw.wrapped(status, 540, 322, 450, 19, status_color);
 
         draw.text("System One model", 282, 380, 21, draw.ink, .left);
@@ -124,10 +162,11 @@ pub const Settings = struct {
             if (chosen) draw.text(entry.about, 284, 566, 18, draw.ink, .left);
         }
 
-        if (settings.save_failed) draw.text("Could not save settings to disk.", 900, 632, 18, draw.red, .center);
+        draw.text(settings.notice, 990, 566, 18, draw.red, .right);
         const done = draw.button(.init(530, 604, 220, 66), "DONE", draw.green, .{ .size = 32, .key = .escape });
         draw.input_enabled = true;
         if (list_was_open) settings.renderList(ai, model_field);
+        if (done) settings.dropCredentialsOfOldServer(ai);
         return done;
     }
 
@@ -192,6 +231,7 @@ fn searchStatus(ai: *const Ai) struct { [:0]const u8, rl.Color } {
         error.NoModels => "Connected, but this server has no System One models.",
         error.Timeout => "The server took too long to answer.",
     }, draw.red };
-    if (ai.models.count == 0) return .{ "", draw.ink };
+    if (ai.models.count == 0) return .{ "Press FIND MODELS to list what this server offers.", draw.ink };
+    if (ai.models.count == max_models) return .{ draw.fmt("Showing the first {d} System One models.", .{max_models}), draw.ink };
     return .{ draw.fmt("Found {d} System One model{s}.", .{ ai.models.count, if (ai.models.count == 1) "" else "s" }), draw.mix(draw.green, draw.ink, 0.35) };
 }

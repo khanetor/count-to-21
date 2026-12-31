@@ -22,7 +22,7 @@ const seat_y = [rules.max_seats]f32{ 498, 556, 578, 556, 498 };
 const cards_above_plate = 99;
 const shoe_position: V = .init(868, 84);
 
-const CardMotion = struct { position: V = shoe_position, flip: f32 = 0, placed: bool = false };
+const CardMotion = struct { position: V = shoe_position, flip: f32 = 0 };
 
 pub const Table = struct {
     game: Game,
@@ -40,7 +40,7 @@ pub const Table = struct {
     round_start: usize = 0,
     count_before: i32 = 0,
     quiz: coach.Quiz = .{},
-    verdict: ?struct { right: bool, text: [320]u8, len: usize, headline: rules.Move } = null,
+    verdict: ?struct { right: bool, best: rules.Move, reason: coach.Note = .{} } = null,
 
     pub fn init(seed: u64, controls: [rules.max_seats]rules.Control) Table {
         return .{ .game = .init(seed, controls) };
@@ -103,6 +103,10 @@ pub const Table = struct {
         }
     }
 
+    pub fn askAgain(table: *Table) void {
+        if (table.decision == null) table.asked = false;
+    }
+
     fn play(table: *Table, move: rules.Move) void {
         table.game.play(move);
         table.timer = 0.75;
@@ -122,6 +126,7 @@ pub const Table = struct {
         table.round_start = table.game.next_card;
         table.count_before = table.game.running_count;
         table.verdict = null;
+        table.quiz.lesson.len = 0;
     }
 
     pub fn render(table: *Table, mode: coach.Mode) void {
@@ -159,14 +164,16 @@ pub const Table = struct {
             coach.say("YOU COUNT", "Keep the running count in your head. I hide it, and ask you for it after each round.", .calm);
             return;
         };
-        const headline = if (verdict.right) "GOOD MOVE!" else fmt("{s} IS BETTER", .{strategy.moveName(verdict.headline)});
-        coach.say(headline, verdict.text[0..verdict.len], if (verdict.right) .happy else .sad);
+        const headline = if (verdict.right) "GOOD MOVE!" else fmt("{s} IS BETTER", .{strategy.moveName(verdict.best)});
+        const reason = if (verdict.reason.len == 0) "The count changes this move. I explain it after you tell me the count." else verdict.reason.text();
+        coach.say(headline, reason, if (verdict.right) .happy else .sad);
     }
 
     fn judgeMove(table: *Table, move: rules.Move) void {
         const advice = strategy.advise(&table.game);
-        table.verdict = .{ .right = advice.move == move, .headline = advice.move, .text = undefined, .len = 0 };
-        table.verdict.?.len = strategy.explain(&table.game, advice, &table.verdict.?.text).len;
+        table.verdict = .{ .right = advice.move == move, .best = advice.move };
+        const note = if (advice.followsCount()) &table.quiz.lesson else &table.verdict.?.reason;
+        note.explain(&table.game, advice);
     }
 
     fn renderDealer(table: *Table) void {
@@ -205,7 +212,6 @@ pub const Table = struct {
     fn renderCard(table: *Table, card: rules.Card, target: V, hidden: bool) void {
         const dt = rl.getFrameTime();
         const motion = &table.motion[card.id];
-        if (!motion.placed) motion.* = .{ .placed = true };
         motion.position = motion.position.lerp(target, 1 - @exp(-13 * dt));
         const near = motion.position.distance(target) < 90;
         if (near and !hidden) motion.flip = @min(motion.flip + dt * 4.5, 1);

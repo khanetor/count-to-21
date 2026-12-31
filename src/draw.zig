@@ -277,8 +277,10 @@ pub fn chip(center: V, radius: f32, color: rl.Color, label: [:0]const u8) void {
     if (label.len > 0) title(label, center.x, center.y - radius * 0.36, radius * 0.72, white, .center);
 }
 
+const max_visible = 200;
+
 pub const TextField = struct {
-    buffer: [512]u8 = undefined,
+    buffer: [4096]u8 = undefined,
     len: usize = 0,
     cursor: usize = 0,
 
@@ -310,8 +312,9 @@ pub const TextField = struct {
         const command = rl.isKeyDown(.left_control) or rl.isKeyDown(.right_control) or
             rl.isKeyDown(.left_super) or rl.isKeyDown(.right_super);
         if (command and rl.isKeyPressed(.v)) {
-            if (@as(?[*:0]const u8, rl.cdef.GetClipboardText())) |pasted| {
-                for (std.mem.span(pasted)) |char| field.insert(char);
+            if (@as(?[*:0]const u8, rl.cdef.GetClipboardText())) |text_pointer| {
+                const pasted = std.mem.span(text_pointer);
+                if (pasted.len <= field.buffer.len - field.len) for (pasted) |char| field.insert(char);
             }
         }
         while (true) {
@@ -343,17 +346,19 @@ pub const TextField = struct {
             text(placeholder, rect.x + 14, y, size, fade(gray, 0.8), .left);
             return;
         }
-        var shown: [512]u8 = undefined;
-        @memcpy(shown[0..field.len], field.slice());
-        if (secret) @memset(shown[0..field.len], '*');
+        const first_visible = field.cursor -| max_visible;
+        const last_visible = @min(first_visible + 2 * max_visible, field.len);
+        var masked: [2 * max_visible]u8 = @splat('*');
+        const shown = if (secret) masked[0 .. last_visible - first_visible] else field.buffer[first_visible..last_visible];
+        const cursor = field.cursor - first_visible;
         const room = rect.width - 28;
         var first: usize = 0;
-        while (textWidth(fmt("{s}", .{shown[first..field.cursor]}), size) > room) first += 1;
-        var last = field.len;
-        while (last > field.cursor and textWidth(fmt("{s}", .{shown[first..last]}), size) > room) last -= 1;
+        while (textWidth(fmt("{s}", .{shown[first..cursor]}), size) > room) first += 1;
+        var last = shown.len;
+        while (last > cursor and textWidth(fmt("{s}", .{shown[first..last]}), size) > room) last -= 1;
         text(fmt("{s}", .{shown[first..last]}), rect.x + 14, y, size, ink, .left);
         if (focused and @mod(rl.getTime(), 1) < 0.6) {
-            const caret = rect.x + 15 + textWidth(fmt("{s}", .{shown[first..field.cursor]}), size);
+            const caret = rect.x + 15 + textWidth(fmt("{s}", .{shown[first..cursor]}), size);
             rl.drawRectangleRec(.init(caret, y - 1, 2.5, size + 2), ink);
         }
     }

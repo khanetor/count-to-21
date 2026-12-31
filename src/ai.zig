@@ -5,8 +5,11 @@ const strategy = @import("count_to_21").strategy;
 const Io = std.Io;
 const Allocator = std.mem.Allocator;
 
-pub const max_models = 64;
+pub const max_models = 256;
+const max_name = 160;
 const timeout_seconds = 20;
+const max_list_bytes = 16 * 1024 * 1024;
+const max_answer_bytes = 64 * 1024;
 const bet_unit = 20;
 
 pub const Server = struct { url: []const u8, token: []const u8 };
@@ -14,7 +17,7 @@ pub const Server = struct { url: []const u8, token: []const u8 };
 pub const Failure = error{ Unreachable, Rejected, BadReply, NoModels, Timeout };
 
 pub const Models = struct {
-    buffers: [max_models][96]u8 = undefined,
+    buffers: [max_models][max_name]u8 = undefined,
     lengths: [max_models]usize = @splat(0),
     count: usize = 0,
 
@@ -28,7 +31,7 @@ pub const Models = struct {
     }
 
     fn add(models: *Models, name: []const u8) void {
-        if (models.count == max_models or name.len > models.buffers[0].len) return;
+        if (models.count == max_models or name.len > max_name) return;
         @memcpy(models.buffers[models.count][0..name.len], name);
         models.lengths[models.count] = name.len;
         models.count += 1;
@@ -74,7 +77,7 @@ fn Task(comptime Result: type) type {
         fn cancel(task: *Self, io: Io) void {
             if (task.future) |*future| future.cancel(io);
             task.future = null;
-            _ = task.arena.reset(.retain_capacity);
+            _ = task.arena.reset(.free_all);
         }
     };
 }
@@ -96,6 +99,7 @@ pub const Ai = struct {
     search_failure: ?Failure = null,
     online: bool = false,
     failed_round: usize = 0,
+    paused: bool = false,
 
     pub fn init(io: Io, gpa: Allocator) Ai {
         return .{
@@ -124,6 +128,15 @@ pub const Ai = struct {
         ai.search.start(ai.io, searchModels, .{ &ai.http, arena, copy });
     }
 
+    pub fn forgetModels(ai: *Ai) void {
+        ai.search.cancel(ai.io);
+        ai.question.cancel(ai.io);
+        ai.searching = false;
+        ai.search_failure = null;
+        ai.models.count = 0;
+        ai.online = false;
+    }
+
     pub fn update(ai: *Ai) void {
         if (!ai.searching) return;
         const result = ai.search.poll(ai.io) orelse return;
@@ -137,22 +150,24 @@ pub const Ai = struct {
 
     pub fn ask(ai: *Ai, game: *rules.Game, server: Server, model: []const u8) void {
         ai.question.cancel(ai.io);
-        if (model.len == 0 or game.round == ai.failed_round) return;
+        if (model.len == 0 or ai.paused or game.round == ai.failed_round) return;
         const arena = ai.question.arena.allocator();
         const body = ai.writeQuestion(arena, game, model) catch return;
         const copy = copyServer(arena, server) catch return;
         ai.question.start(ai.io, askQuestion, .{ &ai.http, arena, copy, body, ai.options });
     }
 
-    pub fn forget(ai: *Ai) void {
+    pub fn restart(ai: *Ai) void {
         ai.question.cancel(ai.io);
         ai.failed_round = 0;
+        ai.paused = false;
     }
 
     pub fn decide(ai: *Ai, game: *rules.Game) ?Decision {
         const result = ai.question.poll(ai.io) orelse return null;
-        const answer = result catch {
+        const answer = result catch |failure| {
             ai.online = false;
+            if (failure == error.Timeout) ai.paused = true;
             ai.failed_round = game.round;
             return bookDecision(game);
         };
@@ -276,38 +291,67 @@ fn copyServer(arena: Allocator, server: Server) !Server {
     return .{ .url = try arena.dupe(u8, root), .token = try arena.dupe(u8, server.token) };
 }
 
+fn host(uri: std.Uri) []const u8 {
+    const component = uri.host orelse return "";
+    return switch (component) {
+        inline else => |text| text,
+    };
+}
+
+pub fn sameOrigin(a: []const u8, b: []const u8) bool {
+    if (std.mem.eql(u8, a, b)) return true;
+    const first = std.Uri.parse(a) catch return false;
+    const second = std.Uri.parse(b) catch return false;
+    return std.ascii.eqlIgnoreCase(first.scheme, second.scheme) and
+        std.ascii.eqlIgnoreCase(host(first), host(second)) and first.port == second.port;
+}
+
+pub fn sendsTokenInClear(url: []const u8) bool {
+    const uri = std.Uri.parse(url) catch return false;
+    if (!std.ascii.eqlIgnoreCase(uri.scheme, "http")) return false;
+    for ([_][]const u8{ "localhost", "127.0.0.1", "[::1]" }) |local| {
+        if (std.ascii.eqlIgnoreCase(host(uri), local)) return false;
+    }
+    return true;
+}
+
 const Reply = struct { status: std.http.Status, body: []const u8 };
 
-fn send(http: *std.http.Client, arena: Allocator, server: Server, path: []const u8, payload: ?[]const u8) !Reply {
-    var body: Io.Writer.Allocating = .init(arena);
+fn send(http: *std.http.Client, arena: Allocator, server: Server, path: []const u8, payload: ?[]const u8, max_bytes: usize) !Reply {
+    var body: Io.Writer = .fixed(try arena.alloc(u8, max_bytes));
     const bearer = try std.fmt.allocPrint(arena, "Bearer {s}", .{server.token});
     const result = try http.fetch(.{
         .location = .{ .url = try std.mem.concat(arena, u8, &.{ server.url, path }) },
         .payload = payload,
-        .response_writer = &body.writer,
+        .response_writer = &body,
         .redirect_behavior = .unhandled,
         .headers = .{
             .content_type = if (payload == null) .default else .{ .override = "application/json" },
             .authorization = if (server.token.len == 0) .default else .{ .override = bearer },
         },
     });
-    return .{ .status = result.status, .body = body.written() };
+    return .{ .status = result.status, .body = body.buffered() };
 }
 
 fn searchModels(http: *std.http.Client, arena: Allocator, server: Server) Failure!Models {
-    const ollama = send(http, arena, server, "/api/tags", null) catch return error.Unreachable;
+    const ollama = send(http, arena, server, "/api/tags", null, max_list_bytes) catch return error.Unreachable;
     if (ollama.status == .ok) {
         if (parseOllamaModels(arena, ollama.body)) |models| {
             return if (models.count == 0) error.NoModels else models;
         } else |_| {}
     }
-    const listed = send(http, arena, server, "/v1/models?output_modalities=all", null) catch return error.Unreachable;
+    const listed = send(http, arena, server, "/v1/models?output_modalities=all", null, max_list_bytes) catch return error.Unreachable;
     switch (listed.status) {
         .ok => {},
         .unauthorized, .forbidden => return error.Rejected,
         else => return error.BadReply,
     }
-    const models = parseModelList(arena, listed.body) catch return error.BadReply;
+    const parsed = parseModelList(arena, listed.body) catch return error.BadReply;
+    var models: Models = .{};
+    for (0..parsed.models.count) |i| {
+        const name = parsed.models.get(i);
+        if (!parsed.unverified[i] or answersQuestions(http, arena, server, name)) models.add(name);
+    }
     return if (models.count == 0) error.NoModels else models;
 }
 
@@ -319,16 +363,36 @@ fn parseOllamaModels(arena: Allocator, body: []const u8) !Models {
     return models;
 }
 
-fn parseModelList(arena: Allocator, body: []const u8) !Models {
+const ModelList = struct { models: Models = .{}, unverified: [max_models]bool = @splat(false) };
+
+fn parseModelList(arena: Allocator, body: []const u8) !ModelList {
     const Architecture = struct { output_modalities: ?[]const []const u8 = null };
     const Listing = struct { data: []const struct { id: []const u8, architecture: ?Architecture = null } };
     const listing = try std.json.parseFromSliceLeaky(Listing, arena, body, .{ .ignore_unknown_fields = true });
-    var models: Models = .{};
+    var list: ModelList = .{};
     for (listing.data) |model| {
         const modalities = if (model.architecture) |architecture| architecture.output_modalities else null;
-        if (modalities == null or includes(modalities.?, "decisions")) models.add(model.id);
+        if (modalities) |known| if (!includes(known, "decisions")) continue;
+        const index = list.models.count;
+        list.models.add(model.id);
+        if (list.models.count > index) list.unverified[index] = modalities == null;
     }
-    return models;
+    return list;
+}
+
+fn answersQuestions(http: *std.http.Client, arena: Allocator, server: Server, model: []const u8) bool {
+    const options = [_]Option{ .{ .key = "yes", .meaning = "The light is on" }, .{ .key = "no", .meaning = "The light is off" } };
+    const body = std.json.Stringify.valueAlloc(arena, .{
+        .model = model,
+        .state = "The light is on.",
+        .questions = .{ .answer = .{
+            .type = "choice",
+            .instructions = "Is the light on?",
+            .criteria = .{ .yes = options[0].meaning, .no = options[1].meaning },
+        } },
+    }, .{}) catch return false;
+    _ = askQuestion(http, arena, server, body, &options) catch return false;
+    return true;
 }
 
 fn includes(list: []const []const u8, wanted: []const u8) bool {
@@ -337,7 +401,7 @@ fn includes(list: []const []const u8, wanted: []const u8) bool {
 }
 
 fn askQuestion(http: *std.http.Client, arena: Allocator, server: Server, body: []const u8, options: []const Option) Failure!Answer {
-    const reply = send(http, arena, server, "/v1/systemone", body) catch return error.Unreachable;
+    const reply = send(http, arena, server, "/v1/systemone", body, max_answer_bytes) catch return error.Unreachable;
     if (reply.status != .ok) return error.BadReply;
     return parseAnswer(arena, reply.body, options) catch error.BadReply;
 }
@@ -368,14 +432,14 @@ test "model discovery keeps only System One models" {
     try testing.expectEqual(1, ollama.count);
     try testing.expectEqualStrings("d3:4b", ollama.get(0));
 
-    const router = try parseModelList(arena.allocator(),
-        \\{"data":[{"id":"a/chat","architecture":{"output_modalities":["text"]}},{"id":"b/jev","architecture":{"output_modalities":["decisions"]}}]}
+    const listed = try parseModelList(arena.allocator(),
+        \\{"data":[{"id":"a/chat","architecture":{"output_modalities":["text"]}},{"id":"b/jev","architecture":{"output_modalities":["decisions"]}},{"id":"mystery"}]}
     );
-    try testing.expectEqual(1, router.count);
-    try testing.expectEqualStrings("b/jev", router.get(0));
-
-    const plain = try parseModelList(arena.allocator(), "{\"data\":[{\"id\":\"jev-latest\",\"object\":\"model\"}]}");
-    try testing.expectEqualStrings("jev-latest", plain.get(0));
+    try testing.expectEqual(2, listed.models.count);
+    try testing.expectEqualStrings("b/jev", listed.models.get(0));
+    try testing.expect(!listed.unverified[0]);
+    try testing.expectEqualStrings("mystery", listed.models.get(1));
+    try testing.expect(listed.unverified[1]);
 }
 
 test "answers map to options and bad answers fail" {
@@ -389,6 +453,16 @@ test "answers map to options and bad answers fail" {
     try testing.expectError(error.UnknownChoice, parseAnswer(arena.allocator(),
         \\{"answers":{"answer":{"choice":"maybe","probabilities":{"maybe":1}}}}
     , &insurance_options));
+}
+
+test "a new server origin is detected" {
+    try testing.expect(sameOrigin("http://localhost:11434", "http://localhost:11434/v1/"));
+    try testing.expect(!sameOrigin("https://openrouter.ai/api", "https://api.typesafe.ai"));
+    try testing.expect(!sameOrigin("https://openrouter.ai/api", "http://openrouter.ai/api"));
+    try testing.expect(!sameOrigin("http://localhost:1", "http://localhost:2"));
+    try testing.expect(sendsTokenInClear("http://10.0.0.5:11434"));
+    try testing.expect(!sendsTokenInClear("http://127.0.0.1:11434"));
+    try testing.expect(!sendsTokenInClear("https://openrouter.ai/api"));
 }
 
 test "server address accepts a trailing slash and v1" {

@@ -65,7 +65,7 @@ fn between(value: u8, low: u8, high: u8) bool {
 }
 
 fn shouldSurrender(s: Situation, count: ?i32) bool {
-    if (s.soft or s.pair == 8) return false;
+    if (s.soft or s.pair == 8 and s.can_split) return false;
     return indexed(&surrender_plays, s.total, s.up, count) orelse
         (s.total == 16 and s.up >= 9 or s.total == 15 and s.up == 10);
 }
@@ -128,11 +128,33 @@ fn situation(game: *Game) Situation {
     };
 }
 
-pub const Advice = struct { move: Move, book: Move };
+pub const Advice = struct {
+    move: Move,
+    book: Move,
+    threshold: i32 = 0,
+
+    pub fn followsCount(advice: Advice) bool {
+        return advice.move != advice.book;
+    }
+};
 
 pub fn advise(game: *Game) Advice {
     const s = situation(game);
-    return .{ .move = choose(s, game.trueCount()), .book = choose(s, null) };
+    const move = choose(s, game.trueCount());
+    const book = choose(s, null);
+    if (move == book) return .{ .move = move, .book = book };
+    const plays: []const IndexPlay = if (move == .surrender or book == .surrender)
+        &surrender_plays
+    else if (move == .split or book == .split)
+        &ten_split_plays
+    else if (move == .double or book == .double)
+        &double_plays
+    else
+        &stand_plays;
+    const threshold = for (plays) |play| {
+        if (play.total == s.total and play.up == s.up) break play.at;
+    } else unreachable;
+    return .{ .move = move, .book = book, .threshold = threshold };
 }
 
 pub fn wantsInsurance(game: *const Game) bool {
@@ -194,22 +216,27 @@ pub fn explain(game: *Game, advice: Advice, buffer: []u8) []const u8 {
     const total = hand.total();
     const up = upName(game);
     const up_bare = up[std.mem.findScalar(u8, up, ' ').? + 1 ..];
+    const up_value = upValue(game);
     const bust = bustPercent(game, hand);
     const tens = tensPercent(game);
-    const count = game.trueCount();
     var writer: std.Io.Writer = .fixed(buffer);
     const out = &writer;
 
-    if (advice.move != advice.book) {
-        out.print("The book says {s}, but the true count is {s}{d}. ", .{
-            moveName(advice.book), if (count > 0) "+" else "", count,
+    if (advice.followsCount()) {
+        const above = game.trueCount() >= advice.threshold;
+        out.print("The book says {s}, but {s} is better at a true count {s} {s}{d}. ", .{
+            moveName(advice.book),
+            moveName(advice.move),
+            if (above) "of at least" else "below",
+            if (advice.threshold > 0) "+" else "",
+            advice.threshold,
         }) catch {};
         (switch (advice.move) {
-            .hit => out.print("Few tens are left, so a hit busts only {d}% of the time.", .{bust}),
-            .stand => out.print("Many tens are left: a hit busts {d}% of the time, and the dealer busts more too.", .{bust}),
-            .double => out.print("{d}% of the cards left are tens, so one card likely makes a strong hand.", .{tens}),
-            .split => out.print("Many tens are left: you make two strong hands and the dealer often busts.", .{}),
-            .surrender => out.print("Many tens are left, so the dealer is likely strong. Save half your bet.", .{}),
+            .hit => out.print("Fewer tens than usual are left, so a hit busts only {d}% of the time.", .{bust}),
+            .stand => out.print("A hit busts {d}% of the time, and each ten that is left makes it worse.", .{bust}),
+            .double => out.print("{d}% of the cards left are tens, so one card often makes a strong hand.", .{tens}),
+            .split => out.print("The dealer busts often now, so two strong hands earn more than one.", .{}),
+            .surrender => out.print("The dealer's hand is likely strong. Save half your bet.", .{}),
         }) catch {};
         return writer.buffered();
     }
@@ -219,6 +246,8 @@ pub fn explain(game: *Game, advice: Advice, buffer: []u8) []const u8 {
             out.print("You cannot bust with {d}. Take a free card.", .{total})
         else if (hand.isSoft())
             out.print("Your ace can count as 1, so one card cannot bust you. Try to improve.", .{})
+        else if (total == 12 and up_value <= 3)
+            out.print("12 is a special case. Only a ten busts you, which is {d}% of the time, and the dealer's {s} is not weak enough to wait for a bust.", .{ bust, up_bare })
         else
             out.print("The dealer's {s} is strong and likely makes 17 or more. A hit busts {d}% of the time, but standing on {d} loses more often.", .{ up_bare, bust, total }),
         .stand => if (hand.isSoft())
@@ -345,24 +374,55 @@ test "the book matches computed expected values" {
     }
 }
 
-test "the count changes the play" {
-    var game = rules.testGame(&.{ 10, 10, 6, 7 });
-    try testing.expectEqual(Move.surrender, advise(&game).move);
-    game.seats[0].hand_count = 2;
-    game.running_count = -12;
-    try testing.expectEqual(Move.hit, advise(&game).move);
-    game.running_count = 6;
-    const advice = advise(&game);
-    try testing.expectEqual(Move.stand, advice.move);
-    try testing.expectEqual(Move.hit, advice.book);
-    var buffer: [256]u8 = undefined;
-    try testing.expect(std.mem.startsWith(u8, explain(&game, advice, &buffer), "The book says HIT, but the true count is +1. "));
+fn expectReason(game: *Game, move: Move, wanted: []const u8) !void {
+    var buffer: [320]u8 = undefined;
+    const advice = advise(game);
+    try testing.expectEqual(move, advice.move);
+    const reason = explain(game, advice, &buffer);
+    if (std.mem.find(u8, reason, wanted) == null) {
+        std.debug.print("reason: {s}\n", .{reason});
+        return error.TestUnexpectedResult;
+    }
 }
 
-test "bust chance uses the unseen cards" {
+test "the count changes the play, and the reason names the threshold" {
+    var game = rules.testGame(&.{ 10, 10, 4, 7, 2 });
+    game.play(.hit);
+    game.running_count = 0;
+    try expectReason(&game, .stand, "The book says HIT, but STAND is better at a true count of at least 0.");
+    game.running_count = -6;
+    try expectReason(&game, .hit, "The dealer's 10 is strong");
+
+    game = rules.testGame(&.{ 10, 10, 5, 7 });
+    try expectReason(&game, .hit, "The book says FOLD, but HIT is better at a true count below 0.");
+    game = rules.testGame(&.{ 5, 1, 6, 7 });
+    game.insure(false);
+    game.running_count = 6;
+    try expectReason(&game, .double, "DOUBLE is better at a true count of at least +1.");
+    game = rules.testGame(&.{ 10, 6, 10, 7 });
+    game.running_count = 24;
+    try expectReason(&game, .split, "SPLIT is better at a true count of at least +4.");
+}
+
+test "a weak dealer card is never called strong" {
+    var game = rules.testGame(&.{ 10, 2, 2, 7 });
+    try expectReason(&game, .hit, "12 is a special case.");
+}
+
+test "eights fold only when they cannot be split" {
+    var game = rules.testGame(&.{ 8, 10, 8, 7 });
+    try testing.expectEqual(Move.split, advise(&game).move);
+    game.seats[0].chips = 0;
+    try testing.expectEqual(Move.surrender, advise(&game).move);
+}
+
+test "bust chance counts exactly the unseen cards, hole card included" {
     var game = rules.testGame(&.{ 10, 6, 6, 7 });
-    const bust = bustPercent(&game, game.actingHand());
-    try testing.expect(bust >= 58 and bust <= 65);
+    for (game.shoe[4..], 0..) |*card, i| card.rank = if (i < 100) 5 else 6;
+    game.next_card = 4;
+    try testing.expectEqual(percent(209, 309), bustPercent(&game, game.actingHand()));
+    game.hole_hidden = false;
+    try testing.expectEqual(percent(208, 308), bustPercent(&game, game.actingHand()));
     try testing.expectEqual(0, bustPercent(&game, &rules.testHand(&.{ 1, 5 })));
 }
 

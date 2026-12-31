@@ -461,12 +461,30 @@ test "split plays two hands" {
 }
 
 test "split aces get one card each and never count as blackjack" {
-    var game = testGame(&.{ 1, 6, 1, 10, 13, 13, 10 });
+    var game = testGame(&.{ 1, 6, 1, 10, 3, 13, 10 });
     game.play(.split);
     try testing.expectEqual(Phase.dealer, game.phase);
     finish(&game);
     try testing.expectEqual(Outcome.win, game.seats[0].hands[1].outcome.?);
     try testing.expectEqual(1200, game.seats[0].chips);
+}
+
+test "the count ignores the hole card until it is shown, and restarts after a shuffle" {
+    var game = testGame(&.{ 10, 9, 8, 10 });
+    try testing.expectEqual(-1, game.running_count);
+    game.play(.stand);
+    try testing.expectEqual(-1, game.running_count);
+    game.advance();
+    try testing.expectEqual(-2, game.running_count);
+    finish(&game);
+    game.startBetting();
+    try testing.expectEqual(-2, game.running_count);
+    try testing.expect(!game.just_shuffled);
+    game.next_card = shoe_size - cut_card;
+    game.startBetting();
+    try testing.expectEqual(0, game.running_count);
+    try testing.expect(game.just_shuffled);
+    try testing.expectEqual(shoe_size, game.cardsLeft());
 }
 
 test "insurance covers a dealer blackjack" {

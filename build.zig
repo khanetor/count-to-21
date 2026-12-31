@@ -44,8 +44,6 @@ pub fn build(b: *std.Build) void {
 
     run_cmd.step.dependOn(b.getInstallStep());
 
-    run_cmd.addPassthruArgs();
-
     const mod_tests = b.addTest(.{
         .root_module = mod,
     });

@@ -40,8 +40,9 @@ const App = struct {
         draw.input_enabled = true;
         if (lesson_was_open) app.lesson.render();
         if (settings_were_open and app.settings.render(&app.ai)) {
-            app.settings.open = false;
-            app.settings.save(app.init.io, app.init.gpa, app.init.environ_map);
+            app.settings.close(app.init.io, app.init.gpa, app.init.environ_map);
+            app.ai.restart();
+            if (app.screen == .table) app.table.askAgain();
         }
     }
 
@@ -54,7 +55,7 @@ const App = struct {
     fn renderTable(app: *App) void {
         app.table.render(app.settings.coach);
         if (draw.button(.init(16, 640, 92, 30), "MENU", draw.navy, .{ .size = 16 })) {
-            app.ai.forget();
+            app.ai.restart();
             app.screen = .title;
         }
         if (draw.button(.init(16, 680, 92, 30), "SETTINGS", draw.navy, .{ .size = 16 })) app.settings.open = true;

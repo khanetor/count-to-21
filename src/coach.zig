@@ -75,7 +75,7 @@ fn divide(x: f32, y: f32) void {
 }
 
 pub fn suggestedBet(game: *const Game) i32 {
-    return strategy.betUnits(game.trueCount()) * rules.min_bet;
+    return game.clampBet(game.turn_seat, strategy.betUnits(game.trueCount()) * rules.min_bet);
 }
 
 pub fn guide(game: *Game, round_start: usize, count_before: i32) void {
@@ -90,14 +90,14 @@ pub fn guide(game: *Game, round_start: usize, count_before: i32) void {
             else if (count >= 2)
                 say(headline, fmt("The true count is {s}: many tens and aces are left. You have the edge, so bet more.", .{signed(count)}), .happy)
             else
-                say(headline, fmt("The true count is {s}. Below +2 the house has the edge, so bet the minimum.", .{signed(count)}), .calm);
+                say(headline, fmt("The true count is {s}. Below +2 you have no real edge, so bet the minimum.", .{signed(count)}), .calm);
             return;
         },
         .insurance => if (human) {
             if (strategy.wantsInsurance(game))
-                say("SAY YES", fmt("The true count is {s}, so many tens are left. The dealer has 21 often enough to make insurance worth it.", .{signed(count)}), .happy)
+                say("SAY YES", fmt("The true count is {s}. As a rule of thumb, insurance is worth it from +{d}: about 1 in 3 cards left is a ten.", .{ signed(count), strategy.insurance_at }), .happy)
             else
-                say("SAY NO", fmt("Only take insurance at a true count of +{d} or more. It is {s} now, so insurance loses money.", .{ strategy.insurance_at, signed(count) }), .calm);
+                say("SAY NO", fmt("Only take insurance at a true count of +{d} or more. It is {s} now, so insurance usually loses money.", .{ strategy.insurance_at, signed(count) }), .calm);
             return;
         },
         .playing => if (human) {
@@ -118,17 +118,30 @@ pub fn guide(game: *Game, round_start: usize, count_before: i32) void {
     say("COUNT ALONG", "Low cards (2 to 6) add 1. Tens, faces and aces take 1 away. 7, 8 and 9 change nothing.", .calm);
 }
 
-const Tally = struct { low: usize = 0, middle: usize = 0, high: usize = 0 };
+const Tally = struct { low: usize = 0, high: usize = 0 };
 
 fn tally(cards: []const rules.Card) Tally {
     var result: Tally = .{};
     for (cards) |card| switch (card.hiLo()) {
         1 => result.low += 1,
-        0 => result.middle += 1,
-        else => result.high += 1,
+        -1 => result.high += 1,
+        else => {},
     };
     return result;
 }
+
+pub const Note = struct {
+    buffer: [320]u8 = undefined,
+    len: usize = 0,
+
+    pub fn text(note: *const Note) []const u8 {
+        return note.buffer[0..note.len];
+    }
+
+    pub fn explain(note: *Note, game: *Game, advice: strategy.Advice) void {
+        note.len = strategy.explain(game, advice, &note.buffer).len;
+    }
+};
 
 pub const Quiz = struct {
     open: bool = false,
@@ -136,6 +149,7 @@ pub const Quiz = struct {
     guess: i32 = 0,
     asked: usize = 0,
     correct: usize = 0,
+    lesson: Note = .{},
 
     pub fn start(quiz: *Quiz, count_before: i32) void {
         quiz.open = true;
@@ -171,9 +185,10 @@ pub const Quiz = struct {
         draw.title(headline, 640, 196, 42, if (right) draw.green else draw.red, .center);
         renderCards(game.shoe[round_start..game.next_card]);
         const seen = tally(game.shoe[round_start..game.next_card]);
-        draw.text(fmt("{s} before,  +{d} low cards,  -{d} high cards  =  {s}", .{ signed(count_before), seen.low, seen.high, signed(answer) }), 640, 412, 24, draw.ink, .center);
-        draw.text(fmt("Your score: {d} of {d}", .{ quiz.correct, quiz.asked }), 640, 446, 20, draw.gray, .center);
-        return draw.button(.init(530, 484, 220, 76), "GO ON", draw.green, .{ .size = 34, .key = .enter, .pulse = true });
+        draw.text(fmt("{s} before,  +{d} low cards,  -{d} high cards  =  {s}", .{ signed(count_before), seen.low, seen.high, signed(answer) }), 640, 384, 24, draw.ink, .center);
+        _ = draw.wrapped(quiz.lesson.text(), 330, 424, 620, 18, draw.ink);
+        draw.text(fmt("Your score: {d} of {d}", .{ quiz.correct, quiz.asked }), 330, 534, 20, draw.gray, .left);
+        return draw.button(.init(530, 502, 220, 70), "GO ON", draw.green, .{ .size = 34, .key = .enter, .pulse = true });
     }
 
     fn renderCards(cards: []const rules.Card) void {
@@ -183,8 +198,8 @@ pub const Quiz = struct {
         var x = 640 - step * gaps / 2;
         for ([_]i32{ 1, 0, -1 }) |group| for (cards) |card| {
             if (card.hiLo() != group) continue;
-            draw.cardFace(card, .init(x, 316), scale, 1);
-            badge(card, x - 13, 362, 0.85);
+            draw.cardFace(card, .init(x, 292), scale, 1);
+            badge(card, x - 13, 338, 0.85);
             x += step;
         };
     }
@@ -197,7 +212,7 @@ const pages = [_]Page{
     .{ .title = "WHY COUNT?", .body = "Cards that were dealt are gone until the next shuffle.\n \nMany tens and aces left? Good for you: you get more blackjacks, which pay extra, and the dealer goes over 21 more often.\n \nMany small cards left? Good for the dealer." },
     .{ .title = "THE RUNNING COUNT", .body = "Start at 0. Each time you see a card, change the count:" },
     .{ .title = "THE TRUE COUNT", .body = "A count of +6 means more when fewer cards are left.\nSo divide the running count by the number of decks left, and round down." },
-    .{ .title = "USE THE COUNT", .body = "True count +1 or lower: bet the minimum.\nTrue count +2 or higher: bet more.\nTrue count +3 or higher: take insurance.\n \nThe count also changes some moves. The coach tells you when.\n \nYour edge is only about 1%, so you still lose many hands. Ready? Play with GUIDE first, then switch to QUIZ in the settings." },
+    .{ .title = "USE THE COUNT", .body = "True count +1 or lower: bet the minimum.\nTrue count +2 or higher: bet more.\nTrue count +3 or higher: take insurance.\n \nThe count also changes some moves. The coach tells you when.\n \nYour edge stays small, about 1% at good counts, so you still lose many hands. Ready? Play with GUIDE first, then switch to QUIZ in the settings." },
 };
 
 pub const Lesson = struct {
