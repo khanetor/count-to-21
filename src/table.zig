@@ -181,6 +181,9 @@ pub const Table = struct {
         if (game.phase == .betting and game.just_shuffled) {
             draw.title("CARDS SHUFFLED", 640, 252, 40, draw.yellow, .center);
             draw.title("The count starts again at 0", 640, 298, 22, draw.white, .center);
+        } else if (game.phase == .settled and game.dealer.isBlackjack()) {
+            draw.title("DEALER HAS BLACKJACK", 640, 262, 34, draw.yellow, .center);
+            draw.title("The round ends before anyone can play", 640, 302, 20, draw.white, .center);
         } else {
             draw.plainTitle("BLACKJACK PAYS 3 TO 2", 640, 268, 26, draw.fade(draw.white, 0.35), .center);
             draw.text("Dealer stands on all 17s", 640, 297, 17, draw.fade(draw.white, 0.35), .center);

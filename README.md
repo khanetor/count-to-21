@@ -29,6 +29,8 @@ Choose who sits in each of the five seats: a player, an AI, or nobody. Several p
 
 Enter presses the glowing button.
 
+The button in the bottom right corner switches to full screen, and so does F11. Escape goes back to the window. The game remembers your choice.
+
 Rules: six decks, reshuffled when a quarter is left. The dealer stands on all 17s. Blackjack pays 3 to 2. You can split once, and double after a split.
 
 ## Learn to count

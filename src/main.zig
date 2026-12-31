@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const rl = @import("raylib");
 const draw = @import("draw.zig");
+const screen = @import("screen.zig");
 const rules = @import("count_to_21").game;
 const Table = @import("table.zig").Table;
 const animals = @import("table.zig").animals;
@@ -19,9 +20,11 @@ const App = struct {
     screen: Screen = .title,
     controls: [rules.max_seats]rules.Control = .{ .ai, .ai, .human, .ai, .ai },
     table: Table = undefined,
+    toggle_screen: bool = false,
     quit: bool = false,
 
     fn frame(app: *App) void {
+        app.updateScreenMode();
         app.updateModels();
         if (app.screen == .table and !app.settings.open) app.table.update(&app.ai, &app.settings);
         rl.beginDrawing();
@@ -37,13 +40,25 @@ const App = struct {
             .setup => app.renderSetup(),
             .table => app.renderTable(),
         }
+        const screen_label = if (screen.isFull()) "WINDOW" else "FULL SCREEN";
+        if (draw.button(.init(1146, 640, 118, 34), screen_label, draw.navy, .{ .size = 16 })) app.toggle_screen = true;
         draw.input_enabled = true;
         if (lesson_was_open) app.lesson.render();
         if (settings_were_open and app.settings.render(&app.ai)) {
+            app.settings.full_screen = screen.isFull();
             app.settings.close(app.init.io, app.init.gpa, app.init.environ_map);
             app.ai.restart();
             if (app.screen == .table) app.table.askAgain();
         }
+    }
+
+    fn updateScreenMode(app: *App) void {
+        const leave = rl.isKeyPressed(.escape) and screen.isFull() and !app.settings.open and !app.lesson.open;
+        if (!app.toggle_screen and !leave and !rl.isKeyPressed(.f11)) return;
+        app.toggle_screen = false;
+        app.settings.full_screen = !screen.isFull();
+        screen.toggle();
+        if (!app.settings.open) app.settings.write(app.init.io, app.init.gpa, app.init.environ_map) catch {};
     }
 
     fn updateModels(app: *App) void {
@@ -146,6 +161,7 @@ pub fn main(init: std.process.Init) !void {
     };
     defer app.ai.deinit();
     app.ai.findModels(app.settings.server());
+    app.toggle_screen = app.settings.full_screen;
     while (!rl.windowShouldClose() and !app.quit) app.frame();
 }
 

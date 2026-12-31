@@ -19,6 +19,7 @@ const Stored = struct {
     token: []const u8 = "",
     model: []const u8 = "",
     coach: Mode = .guide,
+    full_screen: bool = false,
 };
 
 pub const Settings = struct {
@@ -26,6 +27,7 @@ pub const Settings = struct {
     token: draw.TextField = .{},
     model: draw.TextField = .{},
     coach: Mode = .guide,
+    full_screen: bool = false,
     open: bool = false,
     focus: enum { none, url, token } = .none,
     list_open: bool = false,
@@ -52,6 +54,7 @@ pub const Settings = struct {
         settings.token.set(stored.token);
         settings.model.set(stored.model);
         settings.coach = stored.coach;
+        settings.full_screen = stored.full_screen;
         return settings;
     }
 
@@ -87,7 +90,7 @@ pub const Settings = struct {
         ai.forgetModels();
     }
 
-    fn write(settings: *const Settings, io: Io, gpa: std.mem.Allocator, environ: *const std.process.Environ.Map) !void {
+    pub fn write(settings: *const Settings, io: Io, gpa: std.mem.Allocator, environ: *const std.process.Environ.Map) !void {
         var arena_state: std.heap.ArenaAllocator = .init(gpa);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
@@ -96,6 +99,7 @@ pub const Settings = struct {
             .token = settings.token.slice(),
             .model = settings.model.slice(),
             .coach = settings.coach,
+            .full_screen = settings.full_screen,
         };
         const bytes = try std.json.Stringify.valueAlloc(arena, stored, .{ .whitespace = .indent_2 });
         var dir = try Io.Dir.cwd().createDirPathOpen(io, try directory(arena, environ), .{});
