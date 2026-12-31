@@ -62,7 +62,7 @@ pub fn endFrame() void {
 
 pub fn fmt(comptime format: []const u8, args: anytype) [:0]const u8 {
     const ring = struct {
-        var buffers: [16][512]u8 = undefined;
+        var buffers: [16][520]u8 = undefined;
         var next: usize = 0;
     };
     ring.next = (ring.next + 1) % ring.buffers.len;
@@ -276,6 +276,88 @@ pub fn chip(center: V, radius: f32, color: rl.Color, label: [:0]const u8) void {
     rl.drawCircleV(center, radius * 0.66, mix(color, white, 0.2));
     if (label.len > 0) title(label, center.x, center.y - radius * 0.36, radius * 0.72, white, .center);
 }
+
+pub const TextField = struct {
+    buffer: [512]u8 = undefined,
+    len: usize = 0,
+    cursor: usize = 0,
+
+    pub fn set(field: *TextField, value: []const u8) void {
+        field.len = @min(value.len, field.buffer.len);
+        @memcpy(field.buffer[0..field.len], value[0..field.len]);
+        field.cursor = field.len;
+    }
+
+    pub fn slice(field: *const TextField) []const u8 {
+        return field.buffer[0..field.len];
+    }
+
+    fn insert(field: *TextField, char: u8) void {
+        if (field.len == field.buffer.len or char <= ' ' or char > '~') return;
+        @memmove(field.buffer[field.cursor + 1 .. field.len + 1], field.buffer[field.cursor..field.len]);
+        field.buffer[field.cursor] = char;
+        field.cursor += 1;
+        field.len += 1;
+    }
+
+    fn remove(field: *TextField, index: usize) void {
+        @memmove(field.buffer[index .. field.len - 1], field.buffer[index + 1 .. field.len]);
+        field.len -= 1;
+        field.cursor = index;
+    }
+
+    fn edit(field: *TextField) void {
+        const command = rl.isKeyDown(.left_control) or rl.isKeyDown(.right_control) or
+            rl.isKeyDown(.left_super) or rl.isKeyDown(.right_super);
+        if (command and rl.isKeyPressed(.v)) {
+            if (@as(?[*:0]const u8, rl.cdef.GetClipboardText())) |pasted| {
+                for (std.mem.span(pasted)) |char| field.insert(char);
+            }
+        }
+        while (true) {
+            const char = rl.getCharPressed();
+            if (char == 0) break;
+            if (!command) field.insert(std.math.cast(u8, char) orelse continue);
+        }
+        if (typed(.backspace) and field.cursor > 0) {
+            if (command) field.set("") else field.remove(field.cursor - 1);
+        }
+        if (typed(.delete) and field.cursor < field.len) field.remove(field.cursor);
+        if (typed(.left)) field.cursor -|= 1;
+        if (typed(.right)) field.cursor = @min(field.cursor + 1, field.len);
+        if (typed(.home)) field.cursor = 0;
+        if (typed(.end)) field.cursor = field.len;
+    }
+
+    fn typed(key: rl.KeyboardKey) bool {
+        return rl.isKeyPressed(key) or rl.isKeyPressedRepeat(key);
+    }
+
+    pub fn show(field: *TextField, rect: Rect, focused: bool, secret: bool, placeholder: [:0]const u8) void {
+        if (focused and input_enabled) field.edit();
+        round(grow(rect, 4), 16, if (focused) yellow else ink);
+        round(rect, 12, white);
+        const size = 22;
+        const y = rect.y + (rect.height - size) / 2;
+        if (field.len == 0 and !focused) {
+            text(placeholder, rect.x + 14, y, size, fade(gray, 0.8), .left);
+            return;
+        }
+        var shown: [512]u8 = undefined;
+        @memcpy(shown[0..field.len], field.slice());
+        if (secret) @memset(shown[0..field.len], '*');
+        const room = rect.width - 28;
+        var first: usize = 0;
+        while (textWidth(fmt("{s}", .{shown[first..field.cursor]}), size) > room) first += 1;
+        var last = field.len;
+        while (last > field.cursor and textWidth(fmt("{s}", .{shown[first..last]}), size) > room) last -= 1;
+        text(fmt("{s}", .{shown[first..last]}), rect.x + 14, y, size, ink, .left);
+        if (focused and @mod(rl.getTime(), 1) < 0.6) {
+            const caret = rect.x + 15 + textWidth(fmt("{s}", .{shown[first..field.cursor]}), size);
+            rl.drawRectangleRec(.init(caret, y - 1, 2.5, size + 2), ink);
+        }
+    }
+};
 
 pub const Animal = enum { fox, frog, panda, cat, bear, penguin, owl };
 pub const Mood = enum { calm, happy, sad };

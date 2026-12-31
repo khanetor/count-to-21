@@ -4,31 +4,57 @@ const draw = @import("draw.zig");
 const rules = @import("count_to_21").game;
 const Table = @import("table.zig").Table;
 const animals = @import("table.zig").animals;
+const Ai = @import("ai.zig").Ai;
+const Settings = @import("settings.zig").Settings;
 
 const Screen = enum { title, setup, table };
 
 const App = struct {
-    io: std.Io,
+    init: std.process.Init,
+    ai: Ai,
+    settings: Settings,
     screen: Screen = .title,
-    controls: [rules.max_seats]rules.Control = .{ .empty, .human, .human, .human, .empty },
+    controls: [rules.max_seats]rules.Control = .{ .ai, .ai, .human, .ai, .ai },
     table: Table = undefined,
     quit: bool = false,
 
     fn frame(app: *App) void {
-        if (app.screen == .table) app.table.update();
+        app.updateModels();
+        if (app.screen == .table and !app.settings.open) app.table.update(&app.ai, &app.settings);
         rl.beginDrawing();
         defer rl.endDrawing();
         draw.beginFrame();
         defer draw.endFrame();
         draw.background();
+        draw.input_enabled = !app.settings.open;
+        const settings_were_open = app.settings.open;
         switch (app.screen) {
             .title => app.renderTitle(),
             .setup => app.renderSetup(),
-            .table => {
-                app.table.render();
-                if (draw.button(.init(20, 642, 92, 52), "QUIT", draw.navy, .{ .size = 20 })) app.screen = .title;
-            },
+            .table => app.renderTable(),
         }
+        draw.input_enabled = true;
+        if (settings_were_open and app.settings.render(&app.ai)) {
+            app.settings.open = false;
+            app.settings.save(app.init.io, app.init.gpa, app.init.environ_map);
+        }
+    }
+
+    fn updateModels(app: *App) void {
+        app.ai.update();
+        const models = &app.ai.models;
+        if (models.count > 0 and !models.contains(app.settings.model.slice())) app.settings.model.set(models.get(0));
+    }
+
+    fn renderTable(app: *App) void {
+        app.table.render();
+        if (draw.button(.init(16, 640, 92, 30), "MENU", draw.navy, .{ .size = 16 })) {
+            app.ai.forget();
+            app.screen = .title;
+        }
+        if (draw.button(.init(16, 680, 92, 30), "SETTINGS", draw.navy, .{ .size = 16 })) app.settings.open = true;
+        const status = if (app.ai.online) draw.fmt("AI players: {s}", .{app.settings.model.slice()}) else "AI players: strategy book";
+        draw.text(status, 1266, 694, 15, draw.fade(draw.white, 0.7), .right);
     }
 
     fn renderTitle(app: *App) void {
@@ -42,7 +68,8 @@ const App = struct {
             draw.avatar(animal, .init(spot[i], 560 + 12 * @abs(@sin(time * 3 + n))), 52, .happy);
         }
         if (draw.button(.init(500, 470, 280, 96), "PLAY", draw.yellow, .{ .size = 52, .key = .enter, .pulse = true })) app.screen = .setup;
-        if (draw.button(.init(540, 610, 200, 60), "QUIT", draw.navy, .{ .size = 26 })) app.quit = true;
+        if (draw.button(.init(500, 610, 134, 60), "SETTINGS", draw.navy, .{ .size = 22 })) app.settings.open = true;
+        if (draw.button(.init(646, 610, 134, 60), "QUIT", draw.navy, .{ .size = 22 })) app.quit = true;
     }
 
     fn renderSetup(app: *App) void {
@@ -64,14 +91,15 @@ const App = struct {
             };
             if (draw.button(.init(x + 18, 384, 144, 62), label, color, .{ .size = 26 })) control.* = switch (control.*) {
                 .empty => .human,
-                .human, .ai => .empty,
+                .human => .ai,
+                .ai => .empty,
             };
             if (control.* == .human) humans += 1;
         }
         if (draw.button(.init(330, 560, 200, 80), "BACK", draw.navy, .{ .size = 34 })) app.screen = .title;
         if (draw.button(.init(560, 556, 390, 88), "START", draw.green, .{ .size = 46, .key = .enter, .enabled = humans > 0, .pulse = humans > 0 })) {
             var seed: u64 = undefined;
-            app.io.random(std.mem.asBytes(&seed));
+            app.init.io.random(std.mem.asBytes(&seed));
             app.table = .init(seed, app.controls);
             app.screen = .table;
         }
@@ -99,6 +127,16 @@ pub fn main(init: std.process.Init) !void {
     try draw.loadFonts();
     defer draw.unloadFonts();
 
-    var app: App = .{ .io = init.io };
+    var app: App = .{
+        .init = init,
+        .ai = .init(init.io, init.gpa),
+        .settings = .load(init.io, init.arena.allocator(), init.environ_map),
+    };
+    defer app.ai.deinit();
+    app.ai.findModels(app.settings.server());
     while (!rl.windowShouldClose() and !app.quit) app.frame();
+}
+
+test {
+    _ = @import("ai.zig");
 }

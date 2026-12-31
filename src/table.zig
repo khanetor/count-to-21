@@ -3,6 +3,11 @@ const rl = @import("raylib");
 const draw = @import("draw.zig");
 const rules = @import("count_to_21").game;
 
+const Ai = @import("ai.zig").Ai;
+const Decision = @import("ai.zig").Decision;
+const Settings = @import("settings.zig").Settings;
+const strategy = @import("count_to_21").strategy;
+
 const Game = rules.Game;
 const V = rl.Vector2;
 const Rect = rl.Rectangle;
@@ -24,6 +29,11 @@ pub const Table = struct {
     settled_for: f32 = 0,
     pending_bet: i32 = rules.min_bet,
     bettor: ?usize = null,
+    asked: bool = false,
+    think_time: f32 = 0,
+    decision: ?Decision = null,
+    said: [rules.max_seats]?Decision = @splat(null),
+    said_age: [rules.max_seats]f32 = @splat(0),
 
     pub fn init(seed: u64, controls: [rules.max_seats]rules.Control) Table {
         return .{ .game = .init(seed, controls) };
@@ -40,10 +50,14 @@ pub const Table = struct {
         return if (humans == 1) "You" else fmt("Player {d}", .{number});
     }
 
-    pub fn update(table: *Table) void {
+    pub fn update(table: *Table, ai: *Ai, settings: *const Settings) void {
         const game = &table.game;
         const dt = rl.getFrameTime();
         table.timer -= dt;
+        for (&table.said_age) |*age| age.* += dt;
+        if (game.actor()) |seat| {
+            if (game.seats[seat].control == .ai) table.updateAi(seat, ai, settings);
+        }
         if (game.phase == .settled) {
             table.settled_for += dt;
         } else if (game.actor() == null and table.timer <= 0) {
@@ -57,6 +71,33 @@ pub const Table = struct {
             table.bettor = game.turn_seat;
             table.pending_bet = game.clampBet(game.turn_seat, game.seats[game.turn_seat].last_bet);
         }
+    }
+
+    fn updateAi(table: *Table, seat: usize, ai: *Ai, settings: *const Settings) void {
+        const game = &table.game;
+        if (!table.asked) {
+            ai.ask(game, settings.server(), settings.model.slice());
+            table.asked = true;
+            table.think_time = 0;
+            table.decision = null;
+        }
+        table.think_time += rl.getFrameTime();
+        if (table.decision == null) table.decision = ai.decide(game);
+        const decision = table.decision orelse return;
+        if (table.think_time < @as(f32, if (game.phase == .playing) 1 else 0.4)) return;
+        table.asked = false;
+        table.said[seat] = decision;
+        table.said_age[seat] = 0;
+        switch (decision.action) {
+            .bet => |amount| game.bet(amount),
+            .insure => |accept| game.insure(accept),
+            .move => |move| table.play(move),
+        }
+    }
+
+    fn play(table: *Table, move: rules.Move) void {
+        table.game.play(move);
+        table.timer = 0.75;
     }
 
     fn celebrate(table: *Table) void {
@@ -78,6 +119,7 @@ pub const Table = struct {
         for (0..rules.max_seats) |seat| {
             if (table.game.seats[seat].control != .empty) table.renderSeat(seat);
         }
+        for (0..rules.max_seats) |seat| table.renderSpeech(seat);
         draw.drawConfetti();
         table.renderControls();
     }
@@ -166,6 +208,32 @@ pub const Table = struct {
             const top = if (hands.len == 0 and game.phase == .betting) y - 46 else cards_y - 100;
             draw.arrow(x, top + 6 * @sin(time * 7));
         }
+    }
+
+    fn renderSpeech(table: *Table, seat: usize) void {
+        const game = &table.game;
+        if (game.seats[seat].control != .ai) return;
+        const thinking = game.actor() == seat;
+        const spoken = if (table.said_age[seat] < 1.5) table.said[seat] else null;
+        const label = if (thinking and spoken == null)
+            ([_][:0]const u8{ ".", "..", "..." })[@intFromFloat(@mod(rl.getTime() * 3, 3))]
+        else if (spoken) |decision| switch (decision.action) {
+            .bet => return,
+            .insure => |accept| if (accept) "INSURE" else "NO THANKS",
+            .move => |move| fmt("{s}", .{strategy.moveName(move)}),
+        } else return;
+        const confidence = if (spoken) |decision| decision.confidence else null;
+        const note = if (confidence) |c| fmt("{d:.0}% sure", .{c * 100}) else "";
+        const w = @max(draw.titleWidth(label, 24), draw.textWidth(note, 15), 34) + 28;
+        const h: f32 = if (confidence == null) 40 else 56;
+        const x = seat_x[seat] - 78;
+        const y = seat_y[seat] - 40;
+        const rect: Rect = .init(@max(x - w / 2, 10), y - h - 14, w, h);
+        draw.round(draw.grow(rect, 4), 18, draw.ink);
+        draw.arrow(x, y - 8);
+        draw.round(rect, 14, draw.yellow);
+        draw.title(label, rect.x + w / 2, rect.y + 7, 24, draw.white, .center);
+        if (confidence != null) draw.text(note, rect.x + w / 2, rect.y + 35, 15, draw.ink, .center);
     }
 
     fn totalBubble(hand: *const rules.Hand, center: V) void {
@@ -275,9 +343,6 @@ pub const Table = struct {
                 .hint = option.hint,
             })) chosen = option.move;
         }
-        if (chosen) |move| {
-            game.play(move);
-            table.timer = 0.75;
-        }
+        if (chosen) |move| table.play(move);
     }
 };
