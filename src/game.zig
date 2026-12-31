@@ -122,7 +122,7 @@ pub const Game = struct {
         for (&game.seats, controls) |*seat, control| seat.* = .{ .control = control };
         for (&game.shoe, 0..) |*card, i| card.* = .{
             .rank = @intCast(i % 13 + 1),
-            .suit = @enumFromInt(i / 13 % 4),
+            .suit = @fromBackingInt(@intCast(i / 13 % 4)),
             .id = @intCast(i),
         };
         game.shuffle();

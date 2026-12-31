@@ -9,6 +9,12 @@ pub fn build(b: *std.Build) void {
         .target = target,
     });
 
+    const raylib = b.dependency("raylib_zig", .{
+        .target = target,
+        .optimize = optimize,
+        .linux_display_backend = .X11,
+    });
+
     const exe = b.addExecutable(.{
         .name = "count_to_21",
         .root_module = b.createModule(.{
@@ -17,9 +23,11 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
             .imports = &.{
                 .{ .name = "count_to_21", .module = mod },
+                .{ .name = "raylib", .module = raylib.module("raylib") },
             },
         }),
     });
+    exe.root_module.linkLibrary(raylib.artifact("raylib"));
 
     b.installArtifact(exe);
 

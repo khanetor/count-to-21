@@ -1,0 +1,283 @@
+const std = @import("std");
+const rl = @import("raylib");
+const draw = @import("draw.zig");
+const rules = @import("count_to_21").game;
+
+const Game = rules.Game;
+const V = rl.Vector2;
+const Rect = rl.Rectangle;
+const fmt = draw.fmt;
+
+pub const animals = [rules.max_seats]draw.Animal{ .fox, .frog, .panda, .cat, .bear };
+pub const names = [rules.max_seats][:0]const u8{ "Rusty", "Hopper", "Bao", "Miso", "Bruno" };
+
+const seat_x = [rules.max_seats]f32{ 140, 390, 640, 890, 1140 };
+const seat_y = [rules.max_seats]f32{ 498, 556, 578, 556, 498 };
+const shoe_position: V = .init(868, 84);
+
+const CardMotion = struct { position: V = shoe_position, flip: f32 = 0, placed: bool = false };
+
+pub const Table = struct {
+    game: Game,
+    motion: [rules.shoe_size]CardMotion = @splat(.{}),
+    timer: f32 = 0,
+    settled_for: f32 = 0,
+    pending_bet: i32 = rules.min_bet,
+    bettor: ?usize = null,
+
+    pub fn init(seed: u64, controls: [rules.max_seats]rules.Control) Table {
+        return .{ .game = .init(seed, controls) };
+    }
+
+    pub fn seatName(table: *const Table, seat: usize) [:0]const u8 {
+        if (table.game.seats[seat].control == .ai) return names[seat];
+        var humans: usize = 0;
+        var number: usize = 0;
+        for (table.game.seats, 0..) |other, i| if (other.control == .human) {
+            humans += 1;
+            if (i <= seat) number += 1;
+        };
+        return if (humans == 1) "You" else fmt("Player {d}", .{number});
+    }
+
+    pub fn update(table: *Table) void {
+        const game = &table.game;
+        const dt = rl.getFrameTime();
+        table.timer -= dt;
+        if (game.phase == .settled) {
+            table.settled_for += dt;
+        } else if (game.actor() == null and table.timer <= 0) {
+            game.advance();
+            table.timer = if (game.phase == .dealing) 0.24 else 0.75;
+            if (game.phase == .settled) table.celebrate();
+        }
+        if (game.phase != .betting) {
+            table.bettor = null;
+        } else if (table.bettor != game.turn_seat) {
+            table.bettor = game.turn_seat;
+            table.pending_bet = game.clampBet(game.turn_seat, game.seats[game.turn_seat].last_bet);
+        }
+    }
+
+    fn celebrate(table: *Table) void {
+        table.settled_for = 0;
+        for (table.game.seats, 0..) |seat, i| {
+            if (seat.control == .human and seat.net > 0) draw.burst(.init(seat_x[i], seat_y[i] - 60));
+        }
+    }
+
+    fn nextRound(table: *Table) void {
+        table.game.startBetting();
+        table.motion = @splat(.{});
+        table.timer = 0;
+    }
+
+    pub fn render(table: *Table) void {
+        draw.felt();
+        table.renderDealer();
+        for (0..rules.max_seats) |seat| {
+            if (table.game.seats[seat].control != .empty) table.renderSeat(seat);
+        }
+        draw.drawConfetti();
+        table.renderControls();
+    }
+
+    fn renderDealer(table: *Table) void {
+        const game = &table.game;
+        draw.plainTitle("BLACKJACK PAYS 3 TO 2", 640, 268, 26, draw.fade(draw.white, 0.35), .center);
+        draw.text("Dealer stands on all 17s", 640, 297, 17, draw.fade(draw.white, 0.35), .center);
+
+        const left: usize = game.cardsLeft();
+        for (0..4) |i| {
+            const shift: f32 = @floatFromInt(i * 4);
+            const card: rules.Card = .{ .rank = 1, .suit = .spades, .id = 0 };
+            draw.cardFace(card, .init(shoe_position.x + shift, shoe_position.y - shift), 0.8, 0);
+        }
+        draw.title(fmt("{d}", .{left}), shoe_position.x + 6, shoe_position.y + 46, 20, draw.white, .center);
+
+        const lost = game.phase == .settled and game.dealer.isBust();
+        draw.avatar(.penguin, .init(640, 62), 40, if (lost) .sad else .calm);
+        table.renderHand(&game.dealer, .init(640, 176), 260, game.hole_hidden);
+        if (game.dealer.len == 2 and !game.hole_hidden or game.dealer.len > 2) {
+            totalBubble(&game.dealer, .init(640, 242));
+        }
+    }
+
+    fn renderHand(table: *Table, hand: *const rules.Hand, center: V, max_width: f32, hide_second: bool) void {
+        const cards = hand.cards();
+        if (cards.len == 0) return;
+        const gaps: f32 = @floatFromInt(cards.len - 1);
+        const step = if (gaps == 0) 0 else @min(30, (max_width - draw.card_w) / gaps);
+        const left = center.x - step * gaps / 2;
+        for (cards, 0..) |card, i| {
+            const target: V = .init(left + step * @as(f32, @floatFromInt(i)), center.y);
+            table.renderCard(card, target, hide_second and i == 1);
+        }
+    }
+
+    fn renderCard(table: *Table, card: rules.Card, target: V, hidden: bool) void {
+        const dt = rl.getFrameTime();
+        const motion = &table.motion[card.id];
+        if (!motion.placed) motion.* = .{ .placed = true };
+        motion.position = motion.position.lerp(target, 1 - @exp(-13 * dt));
+        const near = motion.position.distance(target) < 90;
+        if (near and !hidden) motion.flip = @min(motion.flip + dt * 4.5, 1);
+        const lift = @sin(motion.flip * std.math.pi) * 0.12;
+        draw.cardFace(card, motion.position, 1 + lift, motion.flip);
+    }
+
+    fn renderSeat(table: *Table, index: usize) void {
+        const game = &table.game;
+        const seat = &game.seats[index];
+        const x = seat_x[index];
+        const y = seat_y[index];
+        const acting = game.actor() == index;
+        const time: f32 = @floatCast(rl.getTime());
+
+        const plate: Rect = .init(x - 98, y - 25, 196, 50);
+        if (acting) draw.round(draw.grow(plate, 9 + 2 * @sin(time * 6)), 30, draw.fade(draw.yellow, 0.9));
+        draw.round(draw.grow(plate, 4), 26, draw.ink);
+        draw.round(plate, 24, if (seat.control == .human) draw.blue else draw.navy);
+        draw.round(.init(plate.x + 8, plate.y + 4, plate.width - 16, 17), 10, draw.fade(draw.white, 0.14));
+        const mood: draw.Mood = if (game.phase != .settled or seat.net == 0) .calm else if (seat.net > 0) .happy else .sad;
+        draw.avatar(animals[index], .init(x - 78, y - 4), 30, mood);
+        draw.title(table.seatName(index), x - 38, y - 23, 20, draw.white, .left);
+        draw.chip(.init(x - 28, y + 11), 8, draw.yellow, "");
+        draw.title(fmt("{d}", .{seat.chips}), x - 14, y + 1, 19, draw.yellow, .left);
+
+        const cards_y = y - 86;
+        const hands = seat.activeHands();
+        for (hands, 0..) |*hand, i| {
+            const split = hands.len == 2;
+            const hand_x = if (split) x + (@as(f32, @floatFromInt(i)) - 0.5) * 122 else x;
+            const active = game.phase == .playing and acting and game.turn_hand == i;
+            if (split and active) draw.round(.init(hand_x - 59, cards_y - 53, 118, 106), 16, draw.fade(draw.yellow, 0.55));
+            table.renderHand(hand, .init(hand_x, cards_y), if (split) 112 else 190, false);
+            if (hand.len > 1) totalBubble(hand, .init(hand_x, cards_y + 44));
+            const bet_y = cards_y - 66;
+            if (hand.outcome) |outcome| {
+                table.renderOutcome(outcome, hand, .init(hand_x, bet_y - 4), i);
+            } else {
+                draw.chip(.init(hand_x - 20, bet_y), 13, if (hand.doubled) draw.purple else draw.red, "");
+                draw.title(fmt("{d}", .{hand.bet}), hand_x, bet_y - 11, 22, draw.white, .left);
+            }
+        }
+        if (acting) {
+            const top = if (hands.len == 0 and game.phase == .betting) y - 46 else cards_y - 100;
+            draw.arrow(x, top + 6 * @sin(time * 7));
+        }
+    }
+
+    fn totalBubble(hand: *const rules.Hand, center: V) void {
+        const total = hand.total();
+        const label = if (hand.isBust())
+            "BUST"
+        else if (hand.isBlackjack())
+            "BLACKJACK"
+        else if (hand.isSoft() and total < 21)
+            fmt("{d} / {d}", .{ total - 10, total })
+        else
+            fmt("{d}", .{total});
+        const color = if (hand.isBust()) draw.red else if (total == 21) draw.orange else draw.ink;
+        const w = draw.titleWidth(label, 20) + 22;
+        draw.round(.init(center.x - w / 2 - 3, center.y - 15, w + 6, 30), 15, draw.ink);
+        draw.round(.init(center.x - w / 2, center.y - 12, w, 24), 12, color);
+        draw.plainTitle(label, center.x, center.y - 10, 20, draw.white, .center);
+    }
+
+    fn renderOutcome(table: *Table, outcome: rules.Outcome, hand: *const rules.Hand, center: V, order: usize) void {
+        const t = std.math.clamp(table.settled_for * 3 - @as(f32, @floatFromInt(order)) * 0.5, 0, 1);
+        if (t == 0) return;
+        const overshoot = 1 + 2.7 * std.math.pow(f32, t - 1, 3) + 1.7 * std.math.pow(f32, t - 1, 2);
+        const half = @divTrunc(hand.bet, 2);
+        const label = switch (outcome) {
+            .win => fmt("+{d}", .{hand.bet}),
+            .blackjack => fmt("+{d}", .{hand.bet + half}),
+            .lose => fmt("-{d}", .{hand.bet}),
+            .surrender => fmt("-{d}", .{half}),
+            .push => "PUSH",
+        };
+        const color = switch (outcome) {
+            .win, .blackjack => draw.green,
+            .lose, .surrender => draw.red,
+            .push => draw.gray,
+        };
+        const size = 34 * overshoot;
+        const w = draw.titleWidth(label, size) + 26;
+        const rect: Rect = .init(center.x - w / 2, center.y - size * 0.7, w, size * 1.4);
+        draw.round(draw.grow(rect, 4), 16, draw.ink);
+        draw.round(rect, 13, color);
+        draw.title(label, center.x, center.y - size / 2, size, draw.white, .center);
+    }
+
+    fn renderControls(table: *Table) void {
+        const game = &table.game;
+        rl.drawRectangleRec(.init(-2000, 622, 5280, 500), draw.fade(draw.ink, 0.6));
+        const seat = game.actor() orelse {
+            if (game.phase == .settled and table.settled_for > 0.6) {
+                if (draw.button(.init(530, 634, 220, 68), "NEXT ROUND", draw.green, .{ .size = 30, .key = .enter, .pulse = true })) table.nextRound();
+            }
+            return;
+        };
+        if (game.seats[seat].control != .human) return;
+        switch (game.phase) {
+            .betting => table.renderBetting(seat),
+            .insurance => {
+                draw.title(fmt("{s}: insurance?", .{table.seatName(seat)}), 630, 652, 26, draw.white, .right);
+                if (draw.button(.init(650, 634, 150, 68), "YES", draw.green, .{ .key = .y, .hint = "Y" })) {
+                    game.insure(true);
+                } else if (draw.button(.init(816, 634, 150, 68), "NO", draw.red, .{ .key = .n, .hint = "N" })) {
+                    game.insure(false);
+                }
+            },
+            else => table.renderMoves(),
+        }
+    }
+
+    fn renderBetting(table: *Table, seat: usize) void {
+        const game = &table.game;
+        draw.title(fmt("{s}, place your bet", .{table.seatName(seat)}), 136, 656, 23, draw.white, .left);
+        const chips = [_]struct { amount: i32, color: rl.Color }{
+            .{ .amount = 10, .color = draw.blue },
+            .{ .amount = 50, .color = draw.red },
+            .{ .amount = 100, .color = draw.purple },
+        };
+        for (chips, 0..) |option, i| {
+            const center: V = .init(444 + @as(f32, @floatFromInt(i)) * 80, 668);
+            const rect: Rect = .init(center.x - 34, center.y - 34, 68, 68);
+            const hovered = draw.input_enabled and rl.checkCollisionPointRec(draw.mouse, rect);
+            draw.chip(center, if (hovered) 36 else 32, option.color, fmt("{d}", .{option.amount}));
+            if (draw.clicked(rect)) table.pending_bet = game.clampBet(seat, table.pending_bet + option.amount);
+        }
+        if (draw.button(.init(658, 640, 106, 58), "CLEAR", draw.gray, .{ .size = 22 })) table.pending_bet = rules.min_bet;
+        draw.chip(.init(806, 668), 22, draw.yellow, "");
+        draw.title(fmt("{d}", .{table.pending_bet}), 836, 649, 38, draw.white, .left);
+        if (draw.button(.init(938, 636, 180, 68), "DEAL", draw.green, .{ .size = 32, .key = .enter, .pulse = true })) game.bet(table.pending_bet);
+    }
+
+    fn renderMoves(table: *Table) void {
+        const game = &table.game;
+        const Option = struct { move: rules.Move, label: [:0]const u8, color: rl.Color, key: rl.KeyboardKey, hint: [:0]const u8 };
+        const options = [_]Option{
+            .{ .move = .hit, .label = "HIT", .color = draw.green, .key = .h, .hint = "H" },
+            .{ .move = .stand, .label = "STAND", .color = draw.red, .key = .s, .hint = "S" },
+            .{ .move = .double, .label = "DOUBLE", .color = draw.purple, .key = .d, .hint = "D" },
+            .{ .move = .split, .label = "SPLIT", .color = draw.blue, .key = .p, .hint = "P" },
+            .{ .move = .surrender, .label = "FOLD", .color = draw.orange, .key = .f, .hint = "F" },
+        };
+        var chosen: ?rules.Move = null;
+        for (options, 0..) |option, i| {
+            const rect: Rect = .init(236 + @as(f32, @floatFromInt(i)) * 164, 634, 150, 68);
+            if (draw.button(rect, option.label, option.color, .{
+                .size = 28,
+                .enabled = game.isLegal(option.move),
+                .key = option.key,
+                .hint = option.hint,
+            })) chosen = option.move;
+        }
+        if (chosen) |move| {
+            game.play(move);
+            table.timer = 0.75;
+        }
+    }
+};
