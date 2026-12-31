@@ -336,7 +336,7 @@ test "the book matches computed expected values" {
             var best: f64 = -9;
             for (values.values) |value| best = @max(best, value);
             const chosen = values.get(choose(s, null));
-            if (best - chosen > 0.012) {
+            if (best - chosen > 0.008) {
                 std.debug.print("{d},{d} against {d}: chose {t} {d:.4}, best {d:.4}\n", .{ a, b, up, choose(s, null), chosen, best });
                 return error.TestUnexpectedResult;
             }
